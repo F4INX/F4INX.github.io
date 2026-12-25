@@ -53,6 +53,11 @@ ignore:
   # so links cannot be checked reliably.
   - ^https://fr\.rs-online\.com(/.*)?$
 
+  # web.ece.ucsb.edu omits the SSL.com intermediate from its TLS
+  # handshake; the missing intermediate is supplied via
+  # certs/extra-intermediates.pem (see linkchecker.py setup_ca_bundle),
+  # so its links are verified normally and must NOT be ignored here.
+
 recheck:
   - ^https://www\.analog\.com(/.*)?$
   - ^https://www\.edn\.com$

@@ -108,3 +108,4 @@ link-test-benchmarks/bin/
 
  # Python stuff (LinkChecker)
 __pycache__/
+.ca-bundle.pem
