@@ -53,6 +53,12 @@ ignore:
   # so links cannot be checked reliably.
   - ^https://fr\.rs-online\.com(/.*)?$
 
+  # The server sends only its leaf certificate, without the
+  # intermediate CA, so TLS verification fails on any client with a
+  # standard CA bundle (CERTIFICATE_VERIFY_FAILED). The site itself
+  # is fine; the misconfiguration is on their side.
+  - ^https://web\.ece\.ucsb\.edu(/.*)?$
+
 recheck:
   - ^https://www\.analog\.com(/.*)?$
   - ^https://www\.edn\.com$
