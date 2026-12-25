@@ -78,8 +78,45 @@ SITEMAP_MAX_BYTES_PER_HOST = 10 * 1024 * 1024
 SITEMAP_CACHE_PREFIX = '__sitemaps__'
 DEFAULT_RECHECK_RATE = 0.5
 CONFIG_FILE = 'linkchecker-config.yaml'
+# Extra intermediate CA certificates (one PEM file) that some servers
+# fail to send in their TLS handshake. When present, they are appended
+# to the certifi bundle and the combined bundle is used via
+# REQUESTS_CA_BUNDLE/SSL_CERT_FILE so that verification succeeds.
+EXTRA_INTERMEDIATES_FILE = os.path.join('certs', 'extra-intermediates.pem')
 USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
+
+
+def setup_ca_bundle(base_dir):
+    """Point requests/urllib3 at a CA bundle extended with extra intermediates.
+
+    Some hosts (e.g. web.ece.ucsb.edu) send only their leaf certificate
+    and omit the intermediate, so verification fails against a standard
+    CA bundle. certs/extra-intermediates.pem holds the missing
+    intermediates; when it exists, a combined bundle is written next to
+    the cache and exported through REQUESTS_CA_BUNDLE and SSL_CERT_FILE.
+    """
+    path = os.path.join(base_dir, EXTRA_INTERMEDIATES_FILE)
+    if not os.path.isfile(path):
+        return
+    try:
+        import certifi
+        with open(certifi.where(), encoding='utf-8') as f:
+            bundle = f.read()
+        with open(path, encoding='utf-8') as f:
+            bundle += '\n' + f.read()
+        combined = os.path.join(base_dir, '.ca-bundle.pem')
+        with open(combined, 'w', encoding='utf-8') as f:
+            f.write(bundle)
+        os.environ.setdefault('REQUESTS_CA_BUNDLE', combined)
+        os.environ.setdefault('SSL_CERT_FILE', combined)
+        print(f'CA bundle: using {combined} '
+              f'(certifi + {EXTRA_INTERMEDIATES_FILE})')
+        return combined
+    except Exception as e:
+        print(f'Warning: could not set up extended CA bundle: {e}',
+              file=sys.stderr)
+        return None
 
 
 class CollectorLogger(_Logger):
@@ -218,7 +255,8 @@ def _externlinks_from_patterns(patterns):
     ]
 
 
-def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None):
+def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
+                    ca_bundle=None):
     """Run LinkChecker via its Python API, return list of url_data objects.
 
     Uses a custom CollectorLogger that collects url_data objects directly,
@@ -226,9 +264,13 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None):
 
     entry_url is the URL to start crawling from. In file mode this is a
     file:// path; in server mode it is an http://localhost:PORT/ URL.
+    ca_bundle, when given, is a PEM file used for TLS verification
+    (see setup_ca_bundle).
     """
     config = configuration.Configuration()
     config.sanitize()
+    if ca_bundle:
+        config['sslverify'] = ca_bundle
 
     config.logger_add(CollectorLogger)
     config['logger'] = config.logger_new('collector')
@@ -1121,6 +1163,8 @@ def main():
         print(f'Error: {config_path} not found.', file=sys.stderr)
         sys.exit(1)
 
+    ca_bundle = setup_ca_bundle(base_dir)
+
     config = load_config(config_path)
 
     # The recheck rate comes from the config file unless overridden
@@ -1186,7 +1230,8 @@ def main():
     else:
         entry_url = public_dir + '/'
     rows = run_linkchecker(public_dir, ignore_entries,
-                           entry_url=entry_url, base_url=server_url)
+                           entry_url=entry_url, base_url=server_url,
+                           ca_bundle=ca_bundle)
 
     if not rows:
         print('Error: LinkChecker did not produce any results.', file=sys.stderr)
