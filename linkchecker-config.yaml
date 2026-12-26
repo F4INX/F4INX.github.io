@@ -86,3 +86,6 @@ silent:
   # All data links are ignored for future evolutions.
   - ^data:.*$
 
+insecure_ssl:
+  # Alive but expired TLS certificate; the page itself loads fine.
+  - ^https://(www\.)?referencedesigner\.com(/.*)?$
