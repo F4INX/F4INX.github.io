@@ -16,6 +16,14 @@ only list the ones actually used as placeholders.
 
 ## Link checking
 
+When a link is dead, do NOT replace it with a web.archive.org snapshot
+just because the link checker reports an error: archive links are meant
+for websites that are not available to the user at all (site gone,
+paywalled, ...), not to mask link validation errors. If the original
+site is alive but blocks the checker (403/429 bot protection), keep the
+original link and let the recheck/ignore patterns in
+`linkchecker-config.yaml` handle it.
+
 LinkChecker takes ~50s to run. Do not pipe its output directly to `grep` or other
 filters in a single command, as the shell will block until completion. Instead,
 redirect output to a log file first, then process the log file. This also saves

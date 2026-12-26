@@ -373,7 +373,7 @@ Input range: slightly lower than ground to Vcc – headroom.
 
 <!-- TODO: Write stuff. -->
 
-[https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know](https://web.archive.org/web/20240619192926/https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know)
+[https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know](https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know)
 
 <figure>
   <img src="/posts/op-amp-introduction/n-p-input.png" />
@@ -382,7 +382,7 @@ Input range: slightly lower than ground to Vcc – headroom.
 
 ### Input supplied with charge pump
 
-[https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know](https://web.archive.org/web/20240619192926/https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know)
+[https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know](https://e2e.ti.com/blogs_/archives/b/thesignal/posts/rail-to-rail-inputs-what-you-should-know)
 
 <figure>
   <img src="/posts/op-amp-introduction/charge-pump-input.png" />
