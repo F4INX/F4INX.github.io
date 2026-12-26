@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## External copyright material
+
+The `static/ext-copyright/` folder is dedicated to content hosted on this
+site whose copyright is NOT owned by the site author (e.g. third-party
+datasheets). Do not put self-written content there. See
+`content/misc/licence.md` for the corresponding licence notice.
+
 ## Placeholder cats
 
 When adding a cat picture used as a placeholder in a post, update the

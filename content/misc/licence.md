@@ -8,6 +8,8 @@ weight: 4
 
 Parts from other authors (e.g. quotes) are copyright their respective authors. All right reserved.
 
+Files under `static/ext-copyright/` (e.g. third-party datasheets in `static/ext-copyright/datasheets/`) are copyright their respective owners (e.g. the component manufacturers) and are hosted here for reference only. All rights reserved by their respective copyright holders; they are NOT covered by the BSD 3-clause licence below.
+
 Parts from both the main author Hadrien Theveneau and co-author Gönül Demir, including both technical content and support source code, is released under the BSD 3-clause licence. See below.
 
 ## BSD 3-clause licence
