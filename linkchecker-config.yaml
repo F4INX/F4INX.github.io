@@ -21,6 +21,12 @@
 #           "Filtered and ignored links" list. Used for non-link entries
 #           like data: URIs.
 #
+# insecure_ssl: URLs matching these patterns are rechecked with TLS
+#           certificate verification disabled. Use only for sites that
+#           are alive but have a broken certificate chain (e.g. expired
+#           certificate); the main LinkChecker run still verifies them
+#           normally and reports the SSL error.
+#
 # One regex per line under each section.
 
 # Requests per second for the primp recheck (0 for no limit).
@@ -79,3 +85,7 @@ silent:
   # data:image/svg+xml; is used for the arrows left to collapsible sections.
   # All data links are ignored for future evolutions.
   - ^data:.*$
+
+insecure_ssl:
+  # Alive but expired TLS certificate; the page itself loads fine.
+  - ^https://(www\.)?referencedesigner\.com(/.*)?$

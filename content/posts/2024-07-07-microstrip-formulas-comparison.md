@@ -293,7 +293,7 @@ IPC-2141 formulas have severe issues and must be used with extreme caution.
 
 [^33]: Electromagnetic compatibility laboratory, "Microstrip impedance calculator," \[Online\]. Available: <https://emclab.mst.edu/resources/tools/pcb-trace-impedance-calculator/microstrip/>. \[Accessed 12 April 2020\].
 
-[^34]: Reference Designer, "Microstrip Impedance Calculator," \[Online\]. Available: <https://web.archive.org/web/20250106210954/https://www.referencedesigner.com/tutorials/si/si_06.php>. \[Accessed 12 April 2020\].
+[^34]: Reference Designer, "Microstrip Impedance Calculator," \[Online\]. Available: <https://www.referencedesigner.com/tutorials/si/si_06.php>. \[Accessed 12 April 2020\].
 
 [^35]: N. Asuni, "PCB Impedance and Capacitance of Microstrip," 01 March 1998. \[Online\]. Available: <https://technick.net/tools/impedance-calculator/microstrip/>. \[Accessed 12 April 2020\].
 
