@@ -207,7 +207,7 @@ def load_config(path):
     and 'rate_limit_cache_ttl_hours', the fixed cache TTL in hours for
     rate-limited links.
     """
-    result = {'ignore': [], 'recheck': [], 'silent': [],
+    result = {'ignore': [], 'recheck': [], 'silent': [], 'insecure_ssl': [],
               'recheck_rate': DEFAULT_RECHECK_RATE,
               'cache_ttl_range': DEFAULT_CACHE_TTL_RANGE,
               'bot_cache_ttl_range': DEFAULT_BOT_CACHE_TTL_RANGE,
@@ -236,7 +236,7 @@ def load_config(path):
     for key, default in (('cache_ttl_range', DEFAULT_CACHE_TTL_RANGE),
                          ('bot_cache_ttl_range', DEFAULT_BOT_CACHE_TTL_RANGE)):
         result[key] = _parse_ttl_range(data.get(key), key, default)
-    for section in ('ignore', 'recheck', 'silent'):
+    for section in ('ignore', 'recheck', 'silent', 'insecure_ssl'):
         patterns = data.get(section, []) or []
         for line in patterns:
             try:
@@ -618,7 +618,7 @@ def _is_bot_block(status, headers, body=''):
     return None
 
 
-def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE):
+def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
     Requests are paced at `rate` per second to avoid tripping bot
@@ -650,6 +650,10 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE):
     akamai_count = 0
 
     client = primp.Client(impersonate="chrome", follow_redirects=True)
+    # URLs matching the insecure_ssl patterns have a broken TLS chain
+    # (e.g. expired certificate) but are otherwise alive; recheck them
+    # with certificate verification disabled.
+    insecure_client = None
     # Some sites reset connections for the Chrome fingerprint (e.g.
     # edn.com); requests that fail are retried once with a Safari
     # fingerprint before giving up.
@@ -659,9 +663,16 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE):
     for i, url in enumerate(sorted(urls)):
         if i and delay:
             time.sleep(delay)
+        use_client = client
+        if any(p.search(url) for p in insecure_ssl):
+            if insecure_client is None:
+                insecure_client = primp.Client(impersonate="chrome",
+                                               follow_redirects=True,
+                                               verify=False)
+            use_client = insecure_client
         try:
             try:
-                response = client.get(url, timeout=30)
+                response = use_client.get(url, timeout=30)
             except Exception:
                 if retry_client is None:
                     retry_client = primp.Client(impersonate="safari",
@@ -1252,7 +1263,8 @@ def main():
                             if _is_error(r) and r.base_url}
         if urls_to_recheck:
             _, recheck_results = recheck_urls(sorted(urls_to_recheck),
-                                              rate=recheck_rate)
+                                              rate=recheck_rate,
+                                              insecure_ssl=config['insecure_ssl'])
             # Verify bot-blocked links against their host's current
             # sitemap (see link-checker-fallback.md).
             recheck_results = verify_blocked_with_sitemaps(
