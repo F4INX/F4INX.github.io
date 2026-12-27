@@ -83,8 +83,8 @@ CONFIG_FILE = 'linkchecker-config.yaml'
 # to the certifi bundle and the combined bundle is used via
 # REQUESTS_CA_BUNDLE/SSL_CERT_FILE so that verification succeeds.
 EXTRA_INTERMEDIATES_FILE = os.path.join('certs', 'extra-intermediates.pem')
-USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
+USER_AGENT = ('f4inx-site-linkchecker/1.0 '
+              '(https://f4inx.github.io; hadrien.theveneau@mailo.com)')
 
 
 def setup_ca_bundle(base_dir):
