@@ -129,16 +129,16 @@ class CollectorLogger(_Logger):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.rows = []
+        # Fetch time per row, parallel to rows (url_data uses __slots__,
+        # so the timestamp cannot be attached to it directly).
+        self.times = []
 
     def start_output(self):
         super().start_output()
 
     def log_url(self, url_data):
-        try:
-            url_data.fetch_ts = time.time()
-        except AttributeError:
-            pass
         self.rows.append(url_data)
+        self.times.append(time.time())
 
     def end_output(self, **kwargs):
         pass
@@ -293,7 +293,7 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
     aggregate_url(aggregate, entry_url or (public_dir + '/'))
     check_urls(aggregate)
 
-    return config['logger'].rows
+    return config['logger'].rows, config['logger'].times
 
 
 def _is_error(ud):
@@ -957,7 +957,7 @@ def write_failure_report(rows, path, timeout=20):
 CHECK_LOG_FILE = 'linkchecker-report.log'
 
 
-def write_check_report(rows, path, recheck_log=None):
+def write_check_report(rows, path, times=None, recheck_log=None):
     """Write a full check report: every URL with its fetch timestamp.
 
     Includes successful, redirected, filtered and failed URLs, plus the
@@ -967,8 +967,8 @@ def write_check_report(rows, path, recheck_log=None):
         f.write(f'Link check report generated {datetime.now().isoformat()}\n')
         f.write(f'User-Agent: {USER_AGENT}\n\n')
         f.write('## LinkChecker results\n\n')
-        for r in rows:
-            ts = getattr(r, 'fetch_ts', None)
+        for i, r in enumerate(rows):
+            ts = times[i] if times and i < len(times) else None
             ts_str = (datetime.fromtimestamp(ts).isoformat()
                       if ts else 'unknown')
             f.write(f'{ts_str}  {r.base_url}  ->  {r.result}\n')
@@ -1322,9 +1322,9 @@ def main():
         entry_url = server_url
     else:
         entry_url = public_dir + '/'
-    rows = run_linkchecker(public_dir, ignore_entries,
-                           entry_url=entry_url, base_url=server_url,
-                           ca_bundle=ca_bundle)
+    rows, row_times = run_linkchecker(public_dir, ignore_entries,
+                                      entry_url=entry_url, base_url=server_url,
+                                      ca_bundle=ca_bundle)
 
     if not rows:
         print('Error: LinkChecker did not produce any results.', file=sys.stderr)
@@ -1381,7 +1381,8 @@ def main():
     n_fail = write_failure_report(rows, failure_log)
     print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
     check_log = os.path.join(SCRIPT_DIR, CHECK_LOG_FILE)
-    n_rows = write_check_report(rows, check_log, recheck_log=recheck_log)
+    n_rows = write_check_report(rows, check_log, times=row_times,
+                                recheck_log=recheck_log)
     print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
     # Extract ignored URLs if requested
