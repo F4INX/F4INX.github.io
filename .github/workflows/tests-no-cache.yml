@@ -4,7 +4,6 @@ name: Tests (no cache)
 # and a cold link-checker run on every execution.
 
 on:
-  pull_request:
   workflow_dispatch:
 
 jobs:
