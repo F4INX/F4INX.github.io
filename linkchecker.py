@@ -66,6 +66,9 @@ DEFAULT_BOT_CACHE_TTL_RANGE = (30 * 24, 45 * 24)
 # throttled shared-runner IP does not fail CI on every run. Only the
 # main LinkChecker run caches 429s; the primp recheck path does not.
 DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS = 7 * 24
+# Shorter TTL for 503s seen on the primp recheck path (e.g. web.archive.org
+# rate-limiting the runner IP): the limit window resets in hours, not days.
+DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS = 24
 # Warning tag the linkchecker package attaches to HTTP 429 responses
 # (linkcheck.checker.const.WARN_HTTP_RATE_LIMITED).
 RATE_LIMITED_TAG = 'http-rate-limited'
@@ -217,7 +220,9 @@ def load_config(path):
               'cache_ttl_range': DEFAULT_CACHE_TTL_RANGE,
               'bot_cache_ttl_range': DEFAULT_BOT_CACHE_TTL_RANGE,
               'rate_limit_cache_ttl_hours':
-                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}
+                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS,
+              'rate_limit_recheck_ttl_hours':
+                  DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}
     if not path or not os.path.isfile(path):
         return result
     with open(path, encoding='utf-8') as f:
@@ -237,6 +242,15 @@ def load_config(path):
         print(f'Warning: invalid rate_limit_cache_ttl_hours in {path}: '
               f'{data.get("rate_limit_cache_ttl_hours")!r}, '
               f'using {DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}',
+              file=sys.stderr)
+    try:
+        result['rate_limit_recheck_ttl_hours'] = float(
+            data.get('rate_limit_recheck_ttl_hours',
+                     DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS))
+    except (TypeError, ValueError):
+        print(f'Warning: invalid rate_limit_recheck_ttl_hours in {path}: '
+              f'{data.get("rate_limit_recheck_ttl_hours")!r}, '
+              f'using {DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}',
               file=sys.stderr)
     for key, default in (('cache_ttl_range', DEFAULT_CACHE_TTL_RANGE),
                          ('bot_cache_ttl_range', DEFAULT_BOT_CACHE_TTL_RANGE)):
@@ -1476,6 +1490,17 @@ def main():
                     entry['ttl_hours'] = random.uniform(
                         *config['cache_ttl_range'])
                 cache[url] = entry
+            elif status == 503:
+                # Transient 503 (e.g. web.archive.org rate-limiting the
+                # runner IP, x-rl: 0): cache as rate-limited with a short
+                # TTL so it is re-verified on a later run instead of
+                # failing every run.
+                cache[url] = {
+                    'result': str(status),
+                    'cached_at': now.isoformat(),
+                    'rate_limited': True,
+                    'ttl_hours': config['rate_limit_recheck_ttl_hours'],
+                }
         cache = prune_cache(cache)
         save_cache(cache_path, cache)
         checked = len(rows) - stats['cached']

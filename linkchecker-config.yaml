@@ -35,10 +35,17 @@ recheck_rate: 0.5
 
 # Fixed cache TTL in hours for rate-limited links (HTTP 429). A 429
 # usually means the shared CI runner IP is throttled, not that the link
-# is dead, so the result is cached instead of failing CI daily. Only the
-# main LinkChecker run caches 429s; the primp recheck path does not
-# (out of scope for now). See link-checker-setup.md.
+# is dead, so the result is cached instead of failing CI daily.
+# The main LinkChecker run caches 429s; the primp recheck path caches
+# 503s under rate_limit_recheck_ttl_hours below.
+# See link-checker-setup.md.
 rate_limit_cache_ttl_hours: 168
+
+# Fixed cache TTL in hours for 503s seen on the primp recheck path
+# (e.g. web.archive.org rate-limiting the runner IP, x-rl: 0). The
+# Wayback limit window resets in hours, so re-verify after a day
+# instead of failing every run.
+rate_limit_recheck_ttl_hours: 24
 
 # Cache TTL range in days for successfully checked external links. A
 # random TTL is drawn from this range for each link when it is cached,
