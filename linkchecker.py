@@ -134,6 +134,10 @@ class CollectorLogger(_Logger):
         super().start_output()
 
     def log_url(self, url_data):
+        try:
+            url_data.fetch_ts = time.time()
+        except AttributeError:
+            pass
         self.rows.append(url_data)
 
     def end_output(self, **kwargs):
@@ -642,9 +646,10 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
         lines.append('')
         lines.append('primp not available — skipped.')
         lines.append('')
-        return lines, []
+        return lines, [], []
 
     results = []
+    log = []
     ok_count = 0
     fail_count = 0
     cloudflare_count = 0
@@ -684,6 +689,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             block = _is_bot_block(status, headers, response.text)
             ok = 200 <= status < 400
             results.append((url, status, ok, block, None))
+            log.append((datetime.now().isoformat(), url, status, ok, block))
             if block == 'cloudflare':
                 cloudflare_count += 1
             elif block == 'akamai':
@@ -694,6 +700,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                 fail_count += 1
         except Exception:
             results.append((url, None, False, None, None))
+            log.append((datetime.now().isoformat(), url, None, False, None))
             fail_count += 1
 
     lines.append('### Rechecked links (primp, browser impersonation)')
@@ -719,7 +726,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             lines.append(f'- ❌ (exception) {url}')
 
     lines.append('')
-    return lines, results
+    return lines, results, log
 
 
 class _SitemapFetcher:
@@ -945,6 +952,35 @@ def write_failure_report(rows, path, timeout=20):
                 f.write(f'Diagnostic GET failed: {type(e).__name__}: {e}\n')
             f.write('\n')
     return len(failures)
+
+
+CHECK_LOG_FILE = 'linkchecker-report.log'
+
+
+def write_check_report(rows, path, recheck_log=None):
+    """Write a full check report: every URL with its fetch timestamp.
+
+    Includes successful, redirected, filtered and failed URLs, plus the
+    primp rechecks with their own timestamps. Uploaded as a CI artifact.
+    """
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'Link check report generated {datetime.now().isoformat()}\n')
+        f.write(f'User-Agent: {USER_AGENT}\n\n')
+        f.write('## LinkChecker results\n\n')
+        for r in rows:
+            ts = getattr(r, 'fetch_ts', None)
+            ts_str = (datetime.fromtimestamp(ts).isoformat()
+                      if ts else 'unknown')
+            f.write(f'{ts_str}  {r.base_url}  ->  {r.result}\n')
+            for w in (r.warnings or []):
+                f.write(f'    warning: {w[0]}: {w[1]}\n')
+        if recheck_log:
+            f.write('\n## Primps rechecks\n\n')
+            for ts, url, status, ok, block in recheck_log:
+                verdict = ('ok' if ok else ('blocked:' + block if block
+                                            else 'error'))
+                f.write(f'{ts}  {url}  ->  {status} ({verdict})\n')
+    return len(rows)
 
 
 def print_summary(rows, silent_patterns, out=print, cached_urls=None,
@@ -1300,6 +1336,7 @@ def main():
     # Cloudflare-protected targets are detected and cached instead of
     # failing CI until a pattern is added by hand.
     recheck_results = []
+    recheck_log = []
     if config['recheck']:
         filtered_urls = extract_ignored_urls(rows, config['silent'],
                                              cached_urls=fresh_cached)
@@ -1308,9 +1345,10 @@ def main():
         urls_to_recheck |= {r.base_url for r in rows
                             if _is_error(r) and r.base_url}
         if urls_to_recheck:
-            _, recheck_results = recheck_urls(sorted(urls_to_recheck),
-                                              rate=recheck_rate,
-                                              insecure_ssl=config['insecure_ssl'])
+            _, recheck_results, recheck_log = recheck_urls(
+                sorted(urls_to_recheck),
+                rate=recheck_rate,
+                insecure_ssl=config['insecure_ssl'])
             # Verify bot-blocked links against their host's current
             # sitemap (see link-checker-fallback.md).
             recheck_results = verify_blocked_with_sitemaps(
@@ -1342,6 +1380,9 @@ def main():
     failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
     n_fail = write_failure_report(rows, failure_log)
     print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
+    check_log = os.path.join(SCRIPT_DIR, CHECK_LOG_FILE)
+    n_rows = write_check_report(rows, check_log, recheck_log=recheck_log)
+    print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
     # Extract ignored URLs if requested
     if args.ignored:

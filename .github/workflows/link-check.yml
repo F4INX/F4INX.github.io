@@ -79,6 +79,14 @@ jobs:
           path: linkchecker-failures.log
           retention-days: 7
 
+      - name: Upload full check report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linkchecker-report
+          path: linkchecker-report.log
+          retention-days: 7
+
       - name: Save link cache
         if: always()
         uses: actions/cache/save@v6
