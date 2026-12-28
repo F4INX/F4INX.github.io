@@ -689,7 +689,8 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             block = _is_bot_block(status, headers, response.text)
             ok = 200 <= status < 400
             results.append((url, status, ok, block, None))
-            log.append((datetime.now().isoformat(), url, status, ok, block))
+            log.append((datetime.now().isoformat(), url, status, ok, block,
+                        dict(response.headers)))
             if block == 'cloudflare':
                 cloudflare_count += 1
             elif block == 'akamai':
@@ -700,7 +701,8 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                 fail_count += 1
         except Exception:
             results.append((url, None, False, None, None))
-            log.append((datetime.now().isoformat(), url, None, False, None))
+            log.append((datetime.now().isoformat(), url, None, False, None,
+                        None))
             fail_count += 1
 
     lines.append('### Rechecked links (primp, browser impersonation)')
@@ -976,10 +978,14 @@ def write_check_report(rows, path, times=None, recheck_log=None):
                 f.write(f'    warning: {w[0]}: {w[1]}\n')
         if recheck_log:
             f.write('\n## Primps rechecks\n\n')
-            for ts, url, status, ok, block in recheck_log:
+            for entry in recheck_log:
+                ts, url, status, ok, block = entry[:5]
+                headers = entry[5] if len(entry) > 5 else None
                 verdict = ('ok' if ok else ('blocked:' + block if block
                                             else 'error'))
                 f.write(f'{ts}  {url}  ->  {status} ({verdict})\n')
+                for k, v in (headers or {}).items():
+                    f.write(f'    {k}: {v}\n')
     return len(rows)
 
 
