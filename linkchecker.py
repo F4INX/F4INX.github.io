@@ -623,6 +623,27 @@ def _is_bot_block(status, headers, body=''):
     return None
 
 
+def _server_retry_delay(headers, default=2.0, cap=30.0):
+    """Extract a server-provided retry delay in seconds from response headers.
+
+    Honors Retry-After (delta-seconds) and the Wayback Machine's
+    refresh header ('2' or '2; url=...'). Returns default when absent.
+    """
+    ra = headers.get('retry-after') or headers.get('Retry-After')
+    if ra:
+        try:
+            return min(float(ra), cap)
+        except ValueError:
+            pass
+    rf = headers.get('refresh') or headers.get('Refresh')
+    if rf:
+        try:
+            return min(float(rf.split(';')[0].strip()), cap)
+        except ValueError:
+            pass
+    return default
+
+
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
@@ -677,13 +698,25 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                                                verify=False)
             use_client = insecure_client
         try:
-            try:
-                response = use_client.get(url, timeout=30)
-            except Exception:
-                if retry_client is None:
-                    retry_client = primp.Client(impersonate="safari",
-                                                follow_redirects=True)
-                response = retry_client.get(url, timeout=30)
+            response = None
+            # Retry 503s with the server-provided delay (Retry-After or
+            # Wayback's refresh header); snapshots still being fetched
+            # answer 503 and succeed shortly after.
+            for attempt in range(3):
+                try:
+                    try:
+                        response = use_client.get(url, timeout=30)
+                    except Exception:
+                        if retry_client is None:
+                            retry_client = primp.Client(impersonate="safari",
+                                                        follow_redirects=True)
+                        response = retry_client.get(url, timeout=30)
+                except Exception:
+                    response = None
+                    break
+                if response.status_code != 503 or attempt == 2:
+                    break
+                time.sleep(_server_retry_delay(response.headers))
             status = response.status_code
             headers = dict(response.headers)
             block = _is_bot_block(status, headers, response.text)
