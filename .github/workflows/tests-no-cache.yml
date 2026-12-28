@@ -1,0 +1,79 @@
+name: Tests (no cache)
+
+# Dedicated test workflow that never uses the Actions cache: fresh venv
+# and a cold link-checker run on every execution.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: Unit tests and cold link check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Hugo
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: 'latest'
+          extended: true
+
+      - name: Restore pip cache
+        # Only the venv is cached here. The link-checker URL cache is
+        # never restored nor saved: each run starts from an empty
+        # cache, fills it during the run, and discards it.
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.venv
+          key: pip-cache-not-used
+          restore-keys: |
+            pip-venv
+
+      - name: Install Python dependencies
+        run: |
+          if [ ! -d ~/.venv ]; then
+            python3 -m venv ~/.venv
+          fi
+          ~/.venv/bin/pip install --upgrade pip
+          ~/.venv/bin/pip install -r requirements.txt
+          ~/.venv/bin/pip install -r requirements-pinned.txt
+
+      - name: Save pip cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.venv
+          key: pip-venv-${{ github.run_id }}
+
+      - name: Run offline unit tests
+        run: ~/.venv/bin/python3 test_linkchecker.py
+
+      - name: Build site
+        run: hugo --minify --baseURL "https://f4inx.github.io/"
+
+      - name: Run LinkChecker from an empty URL cache
+        # Cache is used (and filled) during the run, but never restored
+        # before or saved after, so every run starts cold. This exercises
+        # the cache paths, including 429/503 handling, instead of
+        # bypassing them with --no-cache.
+        run: ~/.venv/bin/python3 linkchecker.py --ci
+
+      - name: Upload failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linkchecker-failures
+          path: linkchecker-failures.log
+          retention-days: 7
+
+      - name: Upload full check report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linkchecker-report
+          path: linkchecker-report.log
+          retention-days: 7

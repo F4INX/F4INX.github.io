@@ -110,7 +110,7 @@ class FakeClient:
 real_client = primp.Client
 primp.Client = FakeClient
 try:
-    lines, results = lc.recheck_urls(
+    lines, results, _log = lc.recheck_urls(
         ['https://ok.example/', 'https://cf.example/',
          'https://akamai.example/', 'https://boom.example/'], rate=0)
 finally:
@@ -133,7 +133,7 @@ check('recheck lines split cloudflare/akamai',
 FakeClient.instances = 0
 primp.Client = FakeClient
 try:
-    _, retry_results = lc.recheck_urls(['https://flaky.example/'], rate=0)
+    _, retry_results, _ = lc.recheck_urls(['https://flaky.example/'], rate=0)
 finally:
     primp.Client = real_client
 check('chrome-failing url succeeds on safari retry',
@@ -142,7 +142,7 @@ check('retry client was created', FakeClient.instances == 2)
 FakeClient.instances = 0
 primp.Client = FakeClient
 try:
-    _, boom_results = lc.recheck_urls(['https://boom.example/'], rate=0)
+    _, boom_results, _ = lc.recheck_urls(['https://boom.example/'], rate=0)
 finally:
     primp.Client = real_client
 check('url failing on both fingerprints is an exception',

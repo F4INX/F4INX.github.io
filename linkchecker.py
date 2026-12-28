@@ -37,6 +37,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from html import unescape
@@ -65,6 +66,9 @@ DEFAULT_BOT_CACHE_TTL_RANGE = (30 * 24, 45 * 24)
 # throttled shared-runner IP does not fail CI on every run. Only the
 # main LinkChecker run caches 429s; the primp recheck path does not.
 DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS = 7 * 24
+# Shorter TTL for 503s seen on the primp recheck path (e.g. web.archive.org
+# rate-limiting the runner IP): the limit window resets in hours, not days.
+DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS = 24
 # Warning tag the linkchecker package attaches to HTTP 429 responses
 # (linkcheck.checker.const.WARN_HTTP_RATE_LIMITED).
 RATE_LIMITED_TAG = 'http-rate-limited'
@@ -83,8 +87,8 @@ CONFIG_FILE = 'linkchecker-config.yaml'
 # to the certifi bundle and the combined bundle is used via
 # REQUESTS_CA_BUNDLE/SSL_CERT_FILE so that verification succeeds.
 EXTRA_INTERMEDIATES_FILE = os.path.join('certs', 'extra-intermediates.pem')
-USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
+USER_AGENT = ('f4inx-site-linkchecker/1.0 '
+              '(https://f4inx.github.io; hadrien.theveneau@mailo.com)')
 
 
 def setup_ca_bundle(base_dir):
@@ -128,12 +132,16 @@ class CollectorLogger(_Logger):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.rows = []
+        # Fetch time per row, parallel to rows (url_data uses __slots__,
+        # so the timestamp cannot be attached to it directly).
+        self.times = []
 
     def start_output(self):
         super().start_output()
 
     def log_url(self, url_data):
         self.rows.append(url_data)
+        self.times.append(time.time())
 
     def end_output(self, **kwargs):
         pass
@@ -212,7 +220,9 @@ def load_config(path):
               'cache_ttl_range': DEFAULT_CACHE_TTL_RANGE,
               'bot_cache_ttl_range': DEFAULT_BOT_CACHE_TTL_RANGE,
               'rate_limit_cache_ttl_hours':
-                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}
+                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS,
+              'rate_limit_recheck_ttl_hours':
+                  DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}
     if not path or not os.path.isfile(path):
         return result
     with open(path, encoding='utf-8') as f:
@@ -232,6 +242,15 @@ def load_config(path):
         print(f'Warning: invalid rate_limit_cache_ttl_hours in {path}: '
               f'{data.get("rate_limit_cache_ttl_hours")!r}, '
               f'using {DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}',
+              file=sys.stderr)
+    try:
+        result['rate_limit_recheck_ttl_hours'] = float(
+            data.get('rate_limit_recheck_ttl_hours',
+                     DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS))
+    except (TypeError, ValueError):
+        print(f'Warning: invalid rate_limit_recheck_ttl_hours in {path}: '
+              f'{data.get("rate_limit_recheck_ttl_hours")!r}, '
+              f'using {DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}',
               file=sys.stderr)
     for key, default in (('cache_ttl_range', DEFAULT_CACHE_TTL_RANGE),
                          ('bot_cache_ttl_range', DEFAULT_BOT_CACHE_TTL_RANGE)):
@@ -288,7 +307,7 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
     aggregate_url(aggregate, entry_url or (public_dir + '/'))
     check_urls(aggregate)
 
-    return config['logger'].rows
+    return config['logger'].rows, config['logger'].times
 
 
 def _is_error(ud):
@@ -618,6 +637,33 @@ def _is_bot_block(status, headers, body=''):
     return None
 
 
+def _server_retry_delay(headers, default=2.0, cap=30.0):
+    """Extract a server-provided retry delay in seconds from response headers.
+
+    Honors Retry-After (delta-seconds) and the Wayback Machine's
+    refresh header ('2' or '2; url=...'). A 50% margin is added to the
+    server-proposed delay to account for timer inaccuracy. Returns
+    default when absent.
+    """
+    delay = None
+    ra = headers.get('retry-after') or headers.get('Retry-After')
+    if ra:
+        try:
+            delay = float(ra)
+        except ValueError:
+            pass
+    if delay is None:
+        rf = headers.get('refresh') or headers.get('Refresh')
+        if rf:
+            try:
+                delay = float(rf.split(';')[0].strip())
+            except ValueError:
+                pass
+    if delay is None:
+        delay = default
+    return min(delay * 1.5, cap)
+
+
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
@@ -641,9 +687,10 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
         lines.append('')
         lines.append('primp not available — skipped.')
         lines.append('')
-        return lines, []
+        return lines, [], []
 
     results = []
+    log = []
     ok_count = 0
     fail_count = 0
     cloudflare_count = 0
@@ -671,18 +718,39 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                                                verify=False)
             use_client = insecure_client
         try:
-            try:
-                response = use_client.get(url, timeout=30)
-            except Exception:
-                if retry_client is None:
-                    retry_client = primp.Client(impersonate="safari",
-                                                follow_redirects=True)
-                response = retry_client.get(url, timeout=30)
+            response = None
+            # Retry 503s with the server-provided delay (Retry-After or
+            # Wayback's refresh header); snapshots still being fetched
+            # answer 503 and succeed shortly after.
+            for attempt in range(3):
+                try:
+                    try:
+                        response = use_client.get(url, timeout=30)
+                    except Exception:
+                        if retry_client is None:
+                            retry_client = primp.Client(impersonate="safari",
+                                                        follow_redirects=True)
+                        response = retry_client.get(url, timeout=30)
+                except Exception:
+                    response = None
+                # Log every attempt, not just the final one.
+                if response is None:
+                    log.append((datetime.now().isoformat(), url, None,
+                                False, None, None, attempt + 1))
+                    break
+                log.append((datetime.now().isoformat(), url,
+                            response.status_code, None, None,
+                            dict(response.headers), attempt + 1))
+                if response.status_code != 503 or attempt == 2:
+                    break
+                time.sleep(_server_retry_delay(response.headers))
             status = response.status_code
             headers = dict(response.headers)
             block = _is_bot_block(status, headers, response.text)
             ok = 200 <= status < 400
             results.append((url, status, ok, block, None))
+            log.append((datetime.now().isoformat(), url, status, ok, block,
+                        dict(response.headers)))
             if block == 'cloudflare':
                 cloudflare_count += 1
             elif block == 'akamai':
@@ -693,6 +761,8 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                 fail_count += 1
         except Exception:
             results.append((url, None, False, None, None))
+            log.append((datetime.now().isoformat(), url, None, False, None,
+                        None))
             fail_count += 1
 
     lines.append('### Rechecked links (primp, browser impersonation)')
@@ -712,13 +782,15 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             lines.append(f'- 🛡️ {status} {url}')
         elif ok:
             lines.append(f'- ✅ {status} {url}')
+        elif status in (429, 503):
+            lines.append(f'- ⏳ {status} {url} (cached as rate-limited)')
         elif status is not None:
             lines.append(f'- ❌ {status} {url}')
         else:
             lines.append(f'- ❌ (exception) {url}')
 
     lines.append('')
-    return lines, results
+    return lines, results, log
 
 
 class _SitemapFetcher:
@@ -901,6 +973,86 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
     return results
 
 
+FAILURE_LOG_FILE = 'linkchecker-failures.log'
+
+
+def write_failure_report(rows, path, timeout=20):
+    """Write a diagnostics report for failing URLs.
+
+    For each error, records the LinkChecker result and warnings plus a
+    fresh diagnostic GET (status line, response headers, body snippet)
+    made with this script's user agent, so failures can be diagnosed
+    from the CI artifact.
+    """
+    failures = [r for r in rows if _is_error(r) and getattr(r, 'base_url', None)]
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'Failure diagnostics generated {datetime.now().isoformat()}\n')
+        f.write(f'User-Agent: {USER_AGENT}\n\n')
+        if not failures:
+            f.write('No failing URLs.\n')
+            return 0
+        for r in failures:
+            f.write('=' * 70 + '\n')
+            f.write(f'URL: {r.base_url}\n')
+            f.write(f'Result: {r.result}\n')
+            for w in (r.warnings or []):
+                f.write(f'Warning: {w[0]}: {w[1]}\n')
+            try:
+                req = urllib.request.Request(
+                    r.base_url, headers={'User-Agent': USER_AGENT})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    f.write(f'Diagnostic GET status: {resp.status} {resp.reason}\n')
+                    for k, v in resp.headers.items():
+                        f.write(f'  {k}: {v}\n')
+                    body = resp.read(2000).decode('utf-8', 'replace')
+                    f.write('Body snippet:\n' + body + '\n')
+            except urllib.error.HTTPError as e:
+                f.write(f'Diagnostic GET status: {e.code} {e.reason}\n')
+                for k, v in (e.headers or {}).items():
+                    f.write(f'  {k}: {v}\n')
+                f.write('Body snippet:\n'
+                        + e.read(2000).decode('utf-8', 'replace') + '\n')
+            except Exception as e:
+                f.write(f'Diagnostic GET failed: {type(e).__name__}: {e}\n')
+            f.write('\n')
+    return len(failures)
+
+
+CHECK_LOG_FILE = 'linkchecker-report.log'
+
+
+def write_check_report(rows, path, times=None, recheck_log=None):
+    """Write a full check report: every URL with its fetch timestamp.
+
+    Includes successful, redirected, filtered and failed URLs, plus the
+    primp rechecks with their own timestamps. Uploaded as a CI artifact.
+    """
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'Link check report generated {datetime.now().isoformat()}\n')
+        f.write(f'User-Agent: {USER_AGENT}\n\n')
+        f.write('## LinkChecker results\n\n')
+        for i, r in enumerate(rows):
+            ts = times[i] if times and i < len(times) else None
+            ts_str = (datetime.fromtimestamp(ts).isoformat()
+                      if ts else 'unknown')
+            f.write(f'{ts_str}  {r.base_url}  ->  {r.result}\n')
+            for w in (r.warnings or []):
+                f.write(f'    warning: {w[0]}: {w[1]}\n')
+        if recheck_log:
+            f.write('\n## Primps rechecks\n\n')
+            for entry in recheck_log:
+                ts, url, status, ok, block = entry[:5]
+                headers = entry[5] if len(entry) > 5 else None
+                attempt = entry[6] if len(entry) > 6 else None
+                verdict = ('ok' if ok else ('blocked:' + block if block
+                                            else 'error'))
+                suffix = f' [attempt {attempt}]' if attempt else ''
+                f.write(f'{ts}  {url}  ->  {status} ({verdict}){suffix}\n')
+                for k, v in (headers or {}).items():
+                    f.write(f'    {k}: {v}\n')
+    return len(rows)
+
+
 def print_summary(rows, silent_patterns, out=print, cached_urls=None,
                   public_ip=None, recheck_results=None, cache=None):
     """Print formatted summary to stdout. Returns the stats dict."""
@@ -919,6 +1071,7 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     # Compute recheck stats
     recheck_ok = 0
     recheck_fail = 0
+    recheck_rate_limited = 0
     recheck_cloudflare = 0
     recheck_akamai = 0
     recheck_sitemap = 0
@@ -933,6 +1086,10 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
                     recheck_akamai += 1
             elif ok:
                 recheck_ok += 1
+            elif status in (429, 503):
+                # Transient rate-limit (cached as rate-limited): a
+                # warning, not an error.
+                recheck_rate_limited += 1
             else:
                 recheck_fail += 1
 
@@ -989,6 +1146,8 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     if recheck_results:
         out(f'| 🔄 Rechecked (primp)         | {recheck_ok:>5} |')
         out(f'| ❌ Recheck errors             | {recheck_fail:>5} |')
+        if recheck_rate_limited:
+            out(f'| ⏳ Recheck rate-limited (cached) | {recheck_rate_limited:>5} |')
         if recheck_cloudflare:
             out(f'| 🛡️ Cloudflare blocked        | {recheck_cloudflare:>5} |')
         if recheck_akamai:
@@ -1065,6 +1224,8 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             for url, status, ok in non_blocked:
                 if ok:
                     out(f'- ✅ {status} {url}')
+                elif status in (429, 503):
+                    out(f'- ⏳ {status} {url} (cached as rate-limited)')
                 elif status is not None:
                     out(f'- ❌ {status} {url}')
                 else:
@@ -1240,9 +1401,9 @@ def main():
         entry_url = server_url
     else:
         entry_url = public_dir + '/'
-    rows = run_linkchecker(public_dir, ignore_entries,
-                           entry_url=entry_url, base_url=server_url,
-                           ca_bundle=ca_bundle)
+    rows, row_times = run_linkchecker(public_dir, ignore_entries,
+                                      entry_url=entry_url, base_url=server_url,
+                                      ca_bundle=ca_bundle)
 
     if not rows:
         print('Error: LinkChecker did not produce any results.', file=sys.stderr)
@@ -1254,6 +1415,7 @@ def main():
     # Cloudflare-protected targets are detected and cached instead of
     # failing CI until a pattern is added by hand.
     recheck_results = []
+    recheck_log = []
     if config['recheck']:
         filtered_urls = extract_ignored_urls(rows, config['silent'],
                                              cached_urls=fresh_cached)
@@ -1262,9 +1424,10 @@ def main():
         urls_to_recheck |= {r.base_url for r in rows
                             if _is_error(r) and r.base_url}
         if urls_to_recheck:
-            _, recheck_results = recheck_urls(sorted(urls_to_recheck),
-                                              rate=recheck_rate,
-                                              insecure_ssl=config['insecure_ssl'])
+            _, recheck_results, recheck_log = recheck_urls(
+                sorted(urls_to_recheck),
+                rate=recheck_rate,
+                insecure_ssl=config['insecure_ssl'])
             # Verify bot-blocked links against their host's current
             # sitemap (see link-checker-fallback.md).
             recheck_results = verify_blocked_with_sitemaps(
@@ -1290,6 +1453,16 @@ def main():
         stats = print_summary(rows, config['silent'], cached_urls=fresh_cached,
                               public_ip=public_ip, recheck_results=recheck_results,
                               cache=cache)
+
+    # Write a diagnostics report for failing URLs; the CI workflow
+    # uploads it as an artifact for manual inspection.
+    failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
+    n_fail = write_failure_report(rows, failure_log)
+    print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
+    check_log = os.path.join(SCRIPT_DIR, CHECK_LOG_FILE)
+    n_rows = write_check_report(rows, check_log, times=row_times,
+                                recheck_log=recheck_log)
+    print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
     # Extract ignored URLs if requested
     if args.ignored:
@@ -1328,6 +1501,17 @@ def main():
                     entry['ttl_hours'] = random.uniform(
                         *config['cache_ttl_range'])
                 cache[url] = entry
+            elif status in (429, 503):
+                # Transient rate-limit (e.g. web.archive.org throttling the
+                # runner IP, x-rl: 0): cache as rate-limited with a short
+                # TTL so it is re-verified on a later run instead of
+                # failing every run.
+                cache[url] = {
+                    'result': str(status),
+                    'cached_at': now.isoformat(),
+                    'rate_limited': True,
+                    'ttl_hours': config['rate_limit_recheck_ttl_hours'],
+                }
         cache = prune_cache(cache)
         save_cache(cache_path, cache)
         checked = len(rows) - stats['cached']
