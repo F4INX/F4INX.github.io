@@ -23,8 +23,9 @@ jobs:
           extended: true
 
       - name: Restore pip cache
-        # Only the venv is cached here; the link-checker URL cache is
-        # intentionally kept cold (--no-cache below).
+        # Only the venv is cached here. The link-checker URL cache is
+        # never restored nor saved: each run starts from an empty
+        # cache, fills it during the run, and discards it.
         uses: actions/cache/restore@v6
         with:
           path: ~/.venv
@@ -54,8 +55,12 @@ jobs:
       - name: Build site
         run: hugo --minify --baseURL "https://f4inx.github.io/"
 
-      - name: Run LinkChecker without cache
-        run: ~/.venv/bin/python3 linkchecker.py --ci --no-cache
+      - name: Run LinkChecker from an empty URL cache
+        # Cache is used (and filled) during the run, but never restored
+        # before or saved after, so every run starts cold. This exercises
+        # the cache paths, including 429/503 handling, instead of
+        # bypassing them with --no-cache.
+        run: ~/.venv/bin/python3 linkchecker.py --ci
 
       - name: Upload failure diagnostics
         if: always()
