@@ -719,7 +719,14 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                         response = retry_client.get(url, timeout=30)
                 except Exception:
                     response = None
+                # Log every attempt, not just the final one.
+                if response is None:
+                    log.append((datetime.now().isoformat(), url, None,
+                                False, None, None, attempt + 1))
                     break
+                log.append((datetime.now().isoformat(), url,
+                            response.status_code, None, None,
+                            dict(response.headers), attempt + 1))
                 if response.status_code != 503 or attempt == 2:
                     break
                 time.sleep(_server_retry_delay(response.headers))
@@ -1020,9 +1027,11 @@ def write_check_report(rows, path, times=None, recheck_log=None):
             for entry in recheck_log:
                 ts, url, status, ok, block = entry[:5]
                 headers = entry[5] if len(entry) > 5 else None
+                attempt = entry[6] if len(entry) > 6 else None
                 verdict = ('ok' if ok else ('blocked:' + block if block
                                             else 'error'))
-                f.write(f'{ts}  {url}  ->  {status} ({verdict})\n')
+                suffix = f' [attempt {attempt}]' if attempt else ''
+                f.write(f'{ts}  {url}  ->  {status} ({verdict}){suffix}\n')
                 for k, v in (headers or {}).items():
                     f.write(f'    {k}: {v}\n')
     return len(rows)
