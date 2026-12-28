@@ -782,6 +782,8 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             lines.append(f'- 🛡️ {status} {url}')
         elif ok:
             lines.append(f'- ✅ {status} {url}')
+        elif status in (429, 503):
+            lines.append(f'- ⏳ {status} {url} (cached as rate-limited)')
         elif status is not None:
             lines.append(f'- ❌ {status} {url}')
         else:
@@ -1069,6 +1071,7 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     # Compute recheck stats
     recheck_ok = 0
     recheck_fail = 0
+    recheck_rate_limited = 0
     recheck_cloudflare = 0
     recheck_akamai = 0
     recheck_sitemap = 0
@@ -1083,6 +1086,10 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
                     recheck_akamai += 1
             elif ok:
                 recheck_ok += 1
+            elif status in (429, 503):
+                # Transient rate-limit (cached as rate-limited): a
+                # warning, not an error.
+                recheck_rate_limited += 1
             else:
                 recheck_fail += 1
 
@@ -1139,6 +1146,8 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     if recheck_results:
         out(f'| 🔄 Rechecked (primp)         | {recheck_ok:>5} |')
         out(f'| ❌ Recheck errors             | {recheck_fail:>5} |')
+        if recheck_rate_limited:
+            out(f'| ⏳ Recheck rate-limited (cached) | {recheck_rate_limited:>5} |')
         if recheck_cloudflare:
             out(f'| 🛡️ Cloudflare blocked        | {recheck_cloudflare:>5} |')
         if recheck_akamai:
@@ -1215,6 +1224,8 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             for url, status, ok in non_blocked:
                 if ok:
                     out(f'- ✅ {status} {url}')
+                elif status in (429, 503):
+                    out(f'- ⏳ {status} {url} (cached as rate-limited)')
                 elif status is not None:
                     out(f'- ❌ {status} {url}')
                 else:
@@ -1490,8 +1501,8 @@ def main():
                     entry['ttl_hours'] = random.uniform(
                         *config['cache_ttl_range'])
                 cache[url] = entry
-            elif status == 503:
-                # Transient 503 (e.g. web.archive.org rate-limiting the
+            elif status in (429, 503):
+                # Transient rate-limit (e.g. web.archive.org throttling the
                 # runner IP, x-rl: 0): cache as rate-limited with a short
                 # TTL so it is re-verified on a later run instead of
                 # failing every run.
