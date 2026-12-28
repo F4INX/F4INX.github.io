@@ -69,7 +69,6 @@ recheck:
   - ^https://www\.edn\.com$
   - ^https://www\.everythingrf\.com(/.*)?$
   - ^https://product\.tdk\.com(/.*)?$
-  - ^https://upload\.wikimedia\.org(/.*)?$
   - ^https://web\.archive\.org(/.*)?$
   - ^https://www\.researchgate\.net(/.*)?$
   - ^https://www\.hindawi\.com(/.*)?$
