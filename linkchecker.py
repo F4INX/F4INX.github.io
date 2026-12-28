@@ -37,6 +37,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from html import unescape
@@ -901,6 +902,51 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
     return results
 
 
+FAILURE_LOG_FILE = 'linkchecker-failures.log'
+
+
+def write_failure_report(rows, path, timeout=20):
+    """Write a diagnostics report for failing URLs.
+
+    For each error, records the LinkChecker result and warnings plus a
+    fresh diagnostic GET (status line, response headers, body snippet)
+    made with this script's user agent, so failures can be diagnosed
+    from the CI artifact.
+    """
+    failures = [r for r in rows if _is_error(r) and getattr(r, 'base_url', None)]
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(f'Failure diagnostics generated {datetime.now().isoformat()}\n')
+        f.write(f'User-Agent: {USER_AGENT}\n\n')
+        if not failures:
+            f.write('No failing URLs.\n')
+            return 0
+        for r in failures:
+            f.write('=' * 70 + '\n')
+            f.write(f'URL: {r.base_url}\n')
+            f.write(f'Result: {r.result}\n')
+            for w in (r.warnings or []):
+                f.write(f'Warning: {w[0]}: {w[1]}\n')
+            try:
+                req = urllib.request.Request(
+                    r.base_url, headers={'User-Agent': USER_AGENT})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    f.write(f'Diagnostic GET status: {resp.status} {resp.reason}\n')
+                    for k, v in resp.headers.items():
+                        f.write(f'  {k}: {v}\n')
+                    body = resp.read(2000).decode('utf-8', 'replace')
+                    f.write('Body snippet:\n' + body + '\n')
+            except urllib.error.HTTPError as e:
+                f.write(f'Diagnostic GET status: {e.code} {e.reason}\n')
+                for k, v in (e.headers or {}).items():
+                    f.write(f'  {k}: {v}\n')
+                f.write('Body snippet:\n'
+                        + e.read(2000).decode('utf-8', 'replace') + '\n')
+            except Exception as e:
+                f.write(f'Diagnostic GET failed: {type(e).__name__}: {e}\n')
+            f.write('\n')
+    return len(failures)
+
+
 def print_summary(rows, silent_patterns, out=print, cached_urls=None,
                   public_ip=None, recheck_results=None, cache=None):
     """Print formatted summary to stdout. Returns the stats dict."""
@@ -1290,6 +1336,12 @@ def main():
         stats = print_summary(rows, config['silent'], cached_urls=fresh_cached,
                               public_ip=public_ip, recheck_results=recheck_results,
                               cache=cache)
+
+    # Write a diagnostics report for failing URLs; the CI workflow
+    # uploads it as an artifact for manual inspection.
+    failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
+    n_fail = write_failure_report(rows, failure_log)
+    print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
 
     # Extract ignored URLs if requested
     if args.ignored:
