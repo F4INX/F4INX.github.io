@@ -1,0 +1,56 @@
+name: Tests (no cache)
+
+# Dedicated test workflow that never uses the Actions cache: fresh venv
+# and a cold link-checker run on every execution.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    name: Unit tests and cold link check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Hugo
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: 'latest'
+          extended: true
+
+      - name: Install Python dependencies (no cache)
+        run: |
+          python3 -m venv ~/.venv
+          ~/.venv/bin/pip install --upgrade pip
+          ~/.venv/bin/pip install -r requirements.txt
+          ~/.venv/bin/pip install -r requirements-pinned.txt
+
+      - name: Run offline unit tests
+        run: ~/.venv/bin/python3 test_linkchecker.py
+
+      - name: Build site
+        run: hugo --minify --baseURL "https://f4inx.github.io/"
+
+      - name: Run LinkChecker without cache
+        run: ~/.venv/bin/python3 linkchecker.py --ci --no-cache
+
+      - name: Upload failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linkchecker-failures
+          path: linkchecker-failures.log
+          retention-days: 7
+
+      - name: Upload full check report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linkchecker-report
+          path: linkchecker-report.log
+          retention-days: 7
