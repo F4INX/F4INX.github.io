@@ -744,6 +744,10 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                 if response.status_code != 503 or attempt == 2:
                     break
                 time.sleep(_server_retry_delay(response.headers))
+            if response is None:
+                results.append((url, None, False, None, None))
+                fail_count += 1
+                continue
             status = response.status_code
             headers = dict(response.headers)
             block = _is_bot_block(status, headers, response.text)
