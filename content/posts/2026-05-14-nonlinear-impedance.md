@@ -276,4 +276,4 @@ Reasoning with load impedances is a common practice in the field of transistor a
 
 [1] David E. ROOT, Jan VERSPECHT, Jason HORN, Mihai MARCU. "X-Parameters: Characterization, Modeling, and Design of Nonlinear RF and Microwave Components." Cambridge University Press, 2013.
 
-[2] Jan VERSPECHT et David E. ROOT. "Polyharmonic distortion modeling." In: IEEE Microwave Magazine 7.3, IEEE (juin 2006), p. 44-57. URL: http://www.janverspecht.com/pdf/phd_ieeemicrowavemagazine.pdf
+[2] Jan VERSPECHT et David E. ROOT. "Polyharmonic distortion modeling." In: IEEE Microwave Magazine 7.3, IEEE (juin 2006), p. 44-57. URL: https://www.janverspecht.com/pdf/phd_ieeemicrowavemagazine.pdf
