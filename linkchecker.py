@@ -627,21 +627,27 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     """Extract a server-provided retry delay in seconds from response headers.
 
     Honors Retry-After (delta-seconds) and the Wayback Machine's
-    refresh header ('2' or '2; url=...'). Returns default when absent.
+    refresh header ('2' or '2; url=...'). A 50% margin is added to the
+    server-proposed delay to account for timer inaccuracy. Returns
+    default when absent.
     """
+    delay = None
     ra = headers.get('retry-after') or headers.get('Retry-After')
     if ra:
         try:
-            return min(float(ra), cap)
+            delay = float(ra)
         except ValueError:
             pass
-    rf = headers.get('refresh') or headers.get('Refresh')
-    if rf:
-        try:
-            return min(float(rf.split(';')[0].strip()), cap)
-        except ValueError:
-            pass
-    return default
+    if delay is None:
+        rf = headers.get('refresh') or headers.get('Refresh')
+        if rf:
+            try:
+                delay = float(rf.split(';')[0].strip())
+            except ValueError:
+                pass
+    if delay is None:
+        delay = default
+    return min(delay * 1.5, cap)
 
 
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
