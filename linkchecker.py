@@ -1460,14 +1460,21 @@ def resolve_paths(args):
     return base_dir, public_dir, config_path
 
 
-def prepare_cache(args, base_dir, config):
-    """Build the externlinks ignore entries and load the URL cache.
+@dataclass
+class CacheState:
+    """Cache-related state threaded through main()."""
+    ignore_entries: list
+    cache: dict
+    cache_path: Optional[str]
+    fresh_cached: set
 
-    Returns (ignore_entries, cache, cache_path, fresh_cached).
-    """
+
+def prepare_cache(args, base_dir, config):
+    """Build the externlinks ignore entries and load the URL cache."""
     ignore_entries = _externlinks_from_patterns(config['ignore'] + config['recheck'])
     if args.no_cache:
-        return ignore_entries, {}, None, set()
+        return CacheState(ignore_entries=ignore_entries, cache={},
+                          cache_path=None, fresh_cached=set())
     cache_path = os.path.join(base_dir, CACHE_FILE)
     cache = load_cache(cache_path)
     renormalize_cache(cache)
@@ -1476,7 +1483,8 @@ def prepare_cache(args, base_dir, config):
         print(f'Cache: {len(fresh_cached)} external links skipped '
               f'(TTL {args.cache_ttl}h)')
     ignore_entries += build_cache_entries(fresh_cached)
-    return ignore_entries, cache, cache_path, fresh_cached
+    return CacheState(ignore_entries=ignore_entries, cache=cache,
+                      cache_path=cache_path, fresh_cached=fresh_cached)
 
 
 def resolve_server(args, public_dir):
@@ -1508,7 +1516,7 @@ def resolve_server(args, public_dir):
     return server_url
 
 
-def run_recheck(rows, config, fresh_cached, cache, recheck_rate):
+def run_recheck(rows, config, state, recheck_rate):
     """Recheck filtered/errored URLs with primp (browser impersonation).
 
     Error URLs are rechecked regardless of patterns so that
@@ -1518,7 +1526,7 @@ def run_recheck(rows, config, fresh_cached, cache, recheck_rate):
     if not config['recheck']:
         return [], []
     filtered_urls = extract_ignored_urls(rows, config['silent'],
-                                        cached_urls=fresh_cached)
+                                        cached_urls=state.fresh_cached)
     urls_to_recheck = {u for u in filtered_urls
                        if any(p.search(u) for p in config['recheck'])}
     urls_to_recheck |= {r.base_url for r in rows
@@ -1531,13 +1539,13 @@ def run_recheck(rows, config, fresh_cached, cache, recheck_rate):
         insecure_ssl=config['insecure_ssl'])
     # Verify bot-blocked links against their host's current
     # sitemap (see link-checker-fallback.md).
-    results = verify_blocked_with_sitemaps(results, cache, config,
+    results = verify_blocked_with_sitemaps(results, state.cache, config,
                                             rate=recheck_rate)
     return results, log
 
 
 def write_outputs(args, rows, row_times, recheck_results, recheck_log,
-                  config, fresh_cached, cache):
+                  config, state):
     """Print the summary (stdout + GITHUB_STEP_SUMMARY in CI) and write
     the failure/check reports and the --ignored file. Returns stats."""
     step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
@@ -1553,12 +1561,16 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
                 print(s, file=sys.stdout)
                 print(s, file=f)
             stats = print_summary(rows, config['silent'], out=out,
-                                  cached_urls=fresh_cached, public_ip=public_ip,
-                                  recheck_results=recheck_results, cache=cache)
+                                  cached_urls=state.fresh_cached,
+                                  public_ip=public_ip,
+                                  recheck_results=recheck_results,
+                                  cache=state.cache)
     else:
-        stats = print_summary(rows, config['silent'], cached_urls=fresh_cached,
-                              public_ip=public_ip, recheck_results=recheck_results,
-                              cache=cache)
+        stats = print_summary(rows, config['silent'],
+                              cached_urls=state.fresh_cached,
+                              public_ip=public_ip,
+                              recheck_results=recheck_results,
+                              cache=state.cache)
 
     # Diagnostics report for failing URLs; the CI workflow uploads it as
     # an artifact for manual inspection.
@@ -1572,7 +1584,7 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
 
     if args.ignored:
         urls = extract_ignored_urls(rows, config['silent'],
-                                    cached_urls=fresh_cached)
+                                    cached_urls=state.fresh_cached)
         with open(args.ignored, 'w') as f:
             for url in urls:
                 f.write(url + '\n')
@@ -1581,18 +1593,17 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
     return stats
 
 
-def update_and_save_cache(cache, cache_path, rows, recheck_results,
-                          config, n_cached):
+def update_and_save_cache(state, rows, recheck_results, config, n_cached):
     """Fold this run's results into the cache, prune and save it."""
-    if cache_path is None:
+    if state.cache_path is None:
         return
     now = datetime.now()
-    update_cache(cache, rows, now, ttl_range=config['cache_ttl_range'],
+    update_cache(state.cache, rows, now, ttl_range=config['cache_ttl_range'],
                  rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
     # Add successfully rechecked URLs to the cache
     for r in recheck_results:
         if r.ok:
-            cache[r.url] = {
+            state.cache[r.url] = {
                 'result': str(r.status),
                 'cached_at': now.isoformat(),
                 'ttl_hours': random.uniform(*config['cache_ttl_range']),
@@ -1610,22 +1621,22 @@ def update_and_save_cache(cache, cache_path, rows, recheck_results,
                 entry['sitemap_verified'] = True
                 entry['ttl_hours'] = random.uniform(
                     *config['cache_ttl_range'])
-            cache[r.url] = entry
+            state.cache[r.url] = entry
         elif r.status in (429, 503):
             # Transient rate-limit (e.g. web.archive.org throttling the
             # runner IP, x-rl: 0): cache as rate-limited with a short
             # TTL so it is re-verified on a later run instead of
             # failing every run.
-            cache[r.url] = {
+            state.cache[r.url] = {
                 'result': str(r.status),
                 'cached_at': now.isoformat(),
                 'rate_limited': True,
                 'ttl_hours': config['rate_limit_recheck_ttl_hours'],
             }
-    cache = prune_cache(cache)
-    save_cache(cache_path, cache)
+    state.cache = prune_cache(state.cache)
+    save_cache(state.cache_path, state.cache)
     checked = len(rows) - n_cached
-    print(f'Cache: {len(cache)} entries saved to {cache_path} '
+    print(f'Cache: {len(state.cache)} entries saved to {state.cache_path} '
           f'({checked} links checked this run)')
 
 
@@ -1641,23 +1652,21 @@ def main():
     if recheck_rate is None:
         recheck_rate = config['recheck_rate']
 
-    ignore_entries, cache, cache_path, fresh_cached = prepare_cache(
-        args, base_dir, config)
+    state = prepare_cache(args, base_dir, config)
     server_url = resolve_server(args, public_dir)
     entry_url = server_url if server_url else public_dir + '/'
-    rows, row_times = run_linkchecker(public_dir, ignore_entries,
+    rows, row_times = run_linkchecker(public_dir, state.ignore_entries,
                                       entry_url=entry_url, base_url=server_url,
                                       ca_bundle=ca_bundle)
     if not rows:
         print('Error: LinkChecker did not produce any results.', file=sys.stderr)
         sys.exit(1)
 
-    recheck_results, recheck_log = run_recheck(rows, config, fresh_cached,
-                                                 cache, recheck_rate)
+    recheck_results, recheck_log = run_recheck(rows, config, state,
+                                                 recheck_rate)
     stats = write_outputs(args, rows, row_times, recheck_results, recheck_log,
-                         config, fresh_cached, cache)
-    update_and_save_cache(cache, cache_path, rows, recheck_results, config,
-                          stats['cached'])
+                         config, state)
+    update_and_save_cache(state, rows, recheck_results, config, stats['cached'])
 
     # Fail CI on errors only; warnings are reported in the summary but
     # do not fail the job (a failing job mails the owner without details).
