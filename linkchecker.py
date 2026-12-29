@@ -93,6 +93,12 @@ USER_AGENT = ('f4inx-site-linkchecker/1.0 '
               '(https://f4inx.github.io; hadrien.theveneau@mailo.com)')
 
 
+def _report_unexpected(e, context):
+    """Report an unexpected exception type without killing the run."""
+    print(f'Warning: unexpected {type(e).__name__} {context}: {e}',
+          file=sys.stderr)
+
+
 def setup_ca_bundle(base_dir):
     """Point requests/urllib3 at a CA bundle extended with extra intermediates.
 
@@ -119,9 +125,12 @@ def setup_ca_bundle(base_dir):
         print(f'CA bundle: using {combined} '
               f'(certifi + {EXTRA_INTERMEDIATES_FILE})')
         return combined
-    except Exception as e:
+    except (ImportError, OSError) as e:
         print(f'Warning: could not set up extended CA bundle: {e}',
               file=sys.stderr)
+        return None
+    except Exception as e:
+        _report_unexpected(e, 'while setting up the CA bundle')
         return None
 
 
@@ -160,7 +169,10 @@ def probe_server(port=DEFAULT_SERVER_PORT, timeout=2):
         req = urllib.request.Request(url, method='HEAD')
         urllib.request.urlopen(req, timeout=timeout)
         return url
-    except Exception:
+    except (urllib.error.URLError, OSError):
+        return None
+    except Exception as e:
+        _report_unexpected(e, f'while probing {url}')
         return None
 
 
@@ -175,13 +187,17 @@ def fetch_public_ip(timeout=5):
     try:
         ipv4 = urllib.request.urlopen(
             'https://api.ipify.org', timeout=timeout).read().decode().strip()
-    except Exception:
+    except (urllib.error.URLError, OSError):
         pass
+    except Exception as e:
+        _report_unexpected(e, 'while fetching the public IPv4')
     try:
         ipv6 = urllib.request.urlopen(
             'https://api6.ipify.org', timeout=timeout).read().decode().strip()
-    except Exception:
+    except (urllib.error.URLError, OSError):
         pass
+    except Exception as e:
+        _report_unexpected(e, 'while fetching the public IPv6')
     parts = []
     parts.append(f'IPv4: {ipv4 or "none"}')
     parts.append(f'IPv6: {ipv6 or "none"}')
@@ -731,7 +747,10 @@ def _fetch_with_retry(url, primary_client, retry_client, log):
             try:
                 response = client.fetch(url, timeout=30)
                 break
-            except Exception:
+            except (OSError, ValueError):
+                response = None
+            except Exception as e:
+                _report_unexpected(e, f'while rechecking {url}')
                 response = None
         # Log every attempt, not just the final one.
         if response is None:
@@ -844,7 +863,8 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             use_client = insecure_client
         try:
             result = _recheck_one(url, use_client, retry_client, log)
-        except Exception:
+        except Exception as e:
+            _report_unexpected(e, f'while rechecking {url}')
             result = RecheckResult(url=url, status=None, ok=False, block=None)
             log.append(RecheckLogEntry(
                 ts=datetime.now().isoformat(),
@@ -921,7 +941,10 @@ class _SitemapFetcher:
             if body[:2] == b'\x1f\x8b':
                 body = gzip.decompress(body)
             text = body.decode('utf-8', 'replace')
-        except Exception:
+        except (OSError, ValueError):
+            text = None
+        except Exception as e:
+            _report_unexpected(e, f'while fetching sitemap {url}')
             text = None
         self.memo[url] = text
         return text
