@@ -160,5 +160,6 @@ successful links are skipped for a random 7-14 days, bot-blocked links
 (Cloudflare, Akamai) for a random 30-45 days, and entries older than
 60 days are pruned.
 
-The check is blocking: the job fails when errors or warnings are found.
-Recheck errors and bot-blocked sites are reported but do not fail the job.
+The check is blocking on errors: the job fails when errors are found.
+Warnings, recheck errors and bot-blocked sites are reported in the summary
+but do not fail the job (a failing job mails the owner without details).

@@ -1623,8 +1623,9 @@ def main():
         print(f'Cache: {len(cache)} entries saved to {cache_path} '
               f'({checked} links checked this run)')
 
-    # Fail CI when errors or warnings were found
-    if stats['errors'] > 0 or stats['warnings'] > 0:
+    # Fail CI on errors only; warnings are reported in the summary but
+    # do not fail the job (a failing job mails the owner without details).
+    if stats['errors'] > 0:
         print(
             f"\nLink check failed: {stats['errors']} error(s), "
             f"{stats['warnings']} warning(s).",
