@@ -52,6 +52,17 @@ from linkcheck.cmdline import aggregate_url
 from linkcheck.director import check_urls, get_aggregate
 from linkcheck.logger import _Logger
 
+# Optional dependencies, imported guarded so the script still runs
+# (with reduced functionality) when they are not installed.
+try:
+    import certifi
+except ImportError:
+    certifi = None
+try:
+    import primp
+except ImportError:
+    primp = None
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_SERVER_PORT = 1313
@@ -109,10 +120,9 @@ def setup_ca_bundle(base_dir):
     the cache and exported through REQUESTS_CA_BUNDLE and SSL_CERT_FILE.
     """
     path = os.path.join(base_dir, EXTRA_INTERMEDIATES_FILE)
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or certifi is None:
         return
     try:
-        import certifi
         with open(certifi.where(), encoding='utf-8') as f:
             bundle = f.read()
         with open(path, encoding='utf-8') as f:
@@ -714,7 +724,6 @@ class LazyClient:
 
     def get(self):
         if self._client is None:
-            import primp
             self._client = primp.Client(**self._client_kwargs)
         return self._client
 
@@ -818,9 +827,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """
     lines = []
 
-    try:
-        import primp
-    except ImportError:
+    if primp is None:
         lines.append('### Rechecked links (primp)')
         lines.append('')
         lines.append('primp not available — skipped.')
@@ -909,9 +916,8 @@ class _SitemapFetcher:
     """Fetch sitemap documents via primp, paced like the recheck."""
 
     def __init__(self, rate):
-        import primp
         self.client = primp.Client(impersonate="chrome",
-                                   follow_redirects=True)
+                                  follow_redirects=True)
         self.delay = 1.0 / rate if rate > 0 else 0.0
         self.count = 0
         self.memo = {}
@@ -1038,12 +1044,9 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
             host = urlparse(r.url).hostname
             if host:
                 blocked_by_host.setdefault(host, []).append(r.url)
-    if not blocked_by_host:
+    if not blocked_by_host or primp is None:
         return list(recheck_results)
-    try:
-        fetcher = _SitemapFetcher(rate)
-    except ImportError:
-        return list(recheck_results)
+    fetcher = _SitemapFetcher(rate)
 
     now = datetime.now()
     verified = set()
