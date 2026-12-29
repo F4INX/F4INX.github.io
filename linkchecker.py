@@ -696,7 +696,21 @@ class RecheckLogEntry:
     attempt: Optional[int] = None
 
 
-def _fetch_with_retry(url, primary_client, get_retry_client, log):
+class LazyClient:
+    """Lazily create a primp.Client with the given impersonation
+    settings on first .get(), then reuse it."""
+    def __init__(self, **client_kwargs):
+        self._client_kwargs = client_kwargs
+        self._client = None
+
+    def get(self):
+        if self._client is None:
+            import primp
+            self._client = primp.Client(**self._client_kwargs)
+        return self._client
+
+
+def _fetch_with_retry(url, primary_client, retry_client, log):
     """GET url with the primary client, falling back to the Safari retry
     client when the primary raises (some sites, e.g. edn.com, reset
     connections for the Chrome fingerprint), and retry 503s up to 3 times
@@ -707,9 +721,12 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
     """
     response = None
     for attempt in range(3):
-        for client in (primary_client, get_retry_client()):
+        # Both clients are LazyClient: .get() builds the underlying
+        # primp client on first use, so the Safari fallback client is
+        # only created when the primary actually fails.
+        for client in (primary_client, retry_client):
             try:
-                response = client.get(url, timeout=30)
+                response = client.get().get(url, timeout=30)
                 break
             except Exception:
                 response = None
@@ -740,12 +757,12 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
     return response
 
 
-def _recheck_one(url, primary_client, get_retry_client, log):
+def _recheck_one(url, primary_client, retry_client, log):
     """Recheck a single URL. Returns a RecheckResult dataclass
     (sitemap is None here; it is filled in by
     verify_blocked_with_sitemaps) and appends the final verdict to log.
     """
-    response = _fetch_with_retry(url, primary_client, get_retry_client, log)
+    response = _fetch_with_retry(url, primary_client, retry_client, log)
     if response is None:
         result = RecheckResult(url=url, status=None, ok=False, block=None)
     else:
@@ -802,23 +819,17 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     cloudflare_count = 0
     akamai_count = 0
 
-    client = primp.Client(impersonate="chrome", follow_redirects=True)
+    client = LazyClient(impersonate="chrome", follow_redirects=True)
     # URLs matching the insecure_ssl patterns have a broken TLS chain
     # (e.g. expired certificate) but are otherwise alive; recheck them
     # with certificate verification disabled.
-    insecure_client = None
+    insecure_client = LazyClient(impersonate="chrome",
+                                  follow_redirects=True, verify=False)
     # Some sites reset connections for the Chrome fingerprint (e.g.
     # edn.com); requests that fail are retried once with a Safari
     # fingerprint before giving up. The client is created lazily and
     # reused across URLs.
-    retry_client = None
-
-    def get_retry_client():
-        nonlocal retry_client
-        if retry_client is None:
-            retry_client = primp.Client(impersonate="safari",
-                                        follow_redirects=True)
-        return retry_client
+    retry_client = LazyClient(impersonate="safari", follow_redirects=True)
 
     delay = 1.0 / rate if rate > 0 else 0.0
 
@@ -827,13 +838,9 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             time.sleep(delay)
         use_client = client
         if any(p.search(url) for p in insecure_ssl):
-            if insecure_client is None:
-                insecure_client = primp.Client(impersonate="chrome",
-                                               follow_redirects=True,
-                                               verify=False)
             use_client = insecure_client
         try:
-            result = _recheck_one(url, use_client, get_retry_client, log)
+            result = _recheck_one(url, use_client, retry_client, log)
         except Exception:
             result = RecheckResult(url=url, status=None, ok=False, block=None)
             log.append(RecheckLogEntry(

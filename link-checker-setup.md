@@ -77,6 +77,9 @@ Other settings are set directly in code:
   can grow methods. Construct them with keyword arguments; keep obvious
   short calls on one line, and use one argument per line for anything
   longer or not obvious.
+- One-off primp clients that may never be used (Safari retry client,
+  insecure-SSL client) are wrapped in `LazyClient(...)`, which builds
+  the client on first `.get()`.
 
 ### Filtered sites
 
