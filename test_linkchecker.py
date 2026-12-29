@@ -116,14 +116,21 @@ try:
 finally:
     primp.Client = real_client
 
-by_url = {r.url: (r.status, r.ok, r.block, r.sitemap) for r in results}
-check('recheck ok tuple', by_url['https://ok.example/'] == (200, True, None, None))
-check('recheck cloudflare tuple',
-      by_url['https://cf.example/'] == (403, False, 'cloudflare', None))
-check('recheck akamai tuple',
-      by_url['https://akamai.example/'] == (403, False, 'akamai', None))
-check('recheck exception tuple',
-      by_url['https://boom.example/'] == (None, False, None, None))
+by_url = {r.url: r for r in results}
+check('recheck ok result',
+      by_url['https://ok.example/'] == lc.RecheckResult(
+          url='https://ok.example/', status=200, ok=True, block=None))
+check('recheck cloudflare result',
+      by_url['https://cf.example/'] == lc.RecheckResult(
+          url='https://cf.example/', status=403, ok=False,
+          block='cloudflare'))
+check('recheck akamai result',
+      by_url['https://akamai.example/'] == lc.RecheckResult(
+          url='https://akamai.example/', status=403, ok=False,
+          block='akamai'))
+check('recheck exception result',
+      by_url['https://boom.example/'] == lc.RecheckResult(
+          url='https://boom.example/', status=None, ok=False, block=None))
 joined = '\n'.join(lines)
 check('recheck lines split cloudflare/akamai',
       '🛡️ Cloudflare |     1' in joined and '🛡️ Akamai |     1' in joined)
@@ -351,16 +358,16 @@ try:
     out = lc.verify_blocked_with_sitemaps(make_results(), vcache, cfg, rate=0)
 finally:
     primp.Client = real_client
-by_url = {r.url: r.sitemap for r in out}
+by_url = {r.url: r for r in out}
 check('sitemap hit (akamai, first child)',
-      by_url[f'https://{HOST}/a.html'] is True)
+      by_url[f'https://{HOST}/a.html'].sitemap is True)
 check('sitemap hit (cloudflare, second child)',
-      by_url[f'https://{HOST}/c.html'] is True)
+      by_url[f'https://{HOST}/c.html'].sitemap is True)
 check('sitemap miss (not listed)',
-      by_url[f'https://{HOST}/missing.html'] is False)
-check('sitemap None for ok link', by_url['https://ok.example/'] is None)
+      by_url[f'https://{HOST}/missing.html'].sitemap is False)
+check('sitemap None for ok link', by_url['https://ok.example/'].sitemap is None)
 check('sitemap None for host without sitemap',
-      by_url['https://nositemap.example/x'] is None)
+      by_url['https://nositemap.example/x'].sitemap is None)
 check('sitemap set cached per host',
       vcache.get(f'__sitemaps__{HOST}', {}).get('children')
       == [f'https://{HOST}/sitemap_a.xml', f'https://{HOST}/sitemap_b.xml'])
@@ -381,8 +388,8 @@ check('second cycle reuses cached sitemap set',
 check('second cycle still fetches children',
       calls_second.count(f'https://{HOST}/sitemap_a.xml') == 1)
 check('second cycle same verdicts',
-      {r.url: r.sitemap for r in out2}
-      == {r.url: r.sitemap for r in out})
+      {r.url: r for r in out2}
+      == {r.url: r for r in out})
 
 # no blocked links -> no fetches at all
 SitemapFakeClient.calls = []
