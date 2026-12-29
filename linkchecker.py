@@ -1423,7 +1423,7 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     return stats
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description='Run LinkChecker and produce a summary.')
     parser.add_argument('--ignored', metavar='FILE', help='Write ignored URLs to this file')
     parser.add_argument('--ci', action='store_true', help='CI mode (use GITHUB_WORKSPACE)')
@@ -1443,121 +1443,103 @@ def main():
                         help='Requests per second for the primp recheck '
                              f'(overrides recheck_rate in {CONFIG_FILE}, '
                              '0 for no limit)')
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    # Determine paths
+
+def resolve_paths(args):
+    """Determine base_dir, public_dir and config_path from the args/env."""
     if args.ci or os.environ.get('GITHUB_WORKSPACE'):
         base_dir = os.environ['GITHUB_WORKSPACE']
-        public_dir = os.path.join(base_dir, 'public')
-        config_path = os.path.join(base_dir, CONFIG_FILE)
     else:
         base_dir = SCRIPT_DIR
-        public_dir = os.path.join(SCRIPT_DIR, 'public')
-        config_path = os.path.join(SCRIPT_DIR, CONFIG_FILE)
-
+    public_dir = os.path.join(base_dir, 'public')
+    config_path = os.path.join(base_dir, CONFIG_FILE)
     if not os.path.isfile(config_path):
         print(f'Error: {config_path} not found.', file=sys.stderr)
         sys.exit(1)
+    return base_dir, public_dir, config_path
 
-    ca_bundle = setup_ca_bundle(base_dir)
 
-    config = load_config(config_path)
+def prepare_cache(args, base_dir, config):
+    """Build the externlinks ignore entries and load the URL cache.
 
-    # The recheck rate comes from the config file unless overridden
-    # on the command line.
-    recheck_rate = args.recheck_rate
-    if recheck_rate is None:
-        recheck_rate = config['recheck_rate']
+    Returns (ignore_entries, cache, cache_path, fresh_cached).
+    """
+    ignore_entries = _externlinks_from_patterns(config['ignore'] + config['recheck'])
+    if args.no_cache:
+        return ignore_entries, {}, None, set()
+    cache_path = os.path.join(base_dir, CACHE_FILE)
+    cache = load_cache(cache_path)
+    renormalize_cache(cache)
+    fresh_cached = get_fresh_cached_urls(cache, args.cache_ttl)
+    if fresh_cached:
+        print(f'Cache: {len(fresh_cached)} external links skipped '
+              f'(TTL {args.cache_ttl}h)')
+    ignore_entries += build_cache_entries(fresh_cached)
+    return ignore_entries, cache, cache_path, fresh_cached
 
-    # Build ignore entries (ignore + recheck patterns) for LinkChecker
-    ignore_patterns = config['ignore'] + config['recheck']
-    ignore_entries = _externlinks_from_patterns(ignore_patterns)
 
-    # Load cache and add cached URLs to ignore list
-    use_cache = not args.no_cache
-    if use_cache:
-        cache_path = os.path.join(base_dir, CACHE_FILE)
-        cache = load_cache(cache_path)
-        renormalize_cache(cache)
-        fresh_cached = get_fresh_cached_urls(cache, args.cache_ttl)
-        if fresh_cached:
-            print(f'Cache: {len(fresh_cached)} external links skipped '
-                  f'(TTL {args.cache_ttl}h)')
-        ignore_entries += build_cache_entries(fresh_cached)
-    else:
-        cache_path = None
-        cache = {}
-        fresh_cached = set()
+def resolve_server(args, public_dir):
+    """Decide server vs file mode; build the site in file mode if needed.
 
-    # Determine whether to use server mode or file mode.
-    # Server mode is never used in CI.
+    Server mode is never used in CI. Returns the server URL or None.
+    """
     server_url = None
     if not args.ci:
-        if args.local_server:
-            server_url = probe_server(port=args.port)
-            if not server_url:
-                print(f'Error: no dev server found on localhost:{args.port}.',
-                      file=sys.stderr)
-                print('Start one with: hugo server', file=sys.stderr)
-                sys.exit(1)
+        server_url = probe_server(port=args.port)
+        if args.local_server and not server_url:
+            print(f'Error: no dev server found on localhost:{args.port}.',
+                  file=sys.stderr)
+            print('Start one with: hugo server', file=sys.stderr)
+            sys.exit(1)
+        if server_url:
+            print(f'Dev server detected at {server_url}')
         else:
-            # Auto-detect: probe the dev server, fall back to file mode.
-            server_url = probe_server(port=args.port)
-            if server_url:
-                print(f'Dev server detected at {server_url}')
-            else:
-                print('No dev server detected, checking local files instead.')
-                print('Start one with: hugo server')
-
+            print('No dev server detected, checking local files instead.')
+            print('Start one with: hugo server')
     if server_url:
         print(f'Checking links on {server_url}')
-    else:
-        # File mode: build site if needed (local only)
-        if not args.ci and not os.path.isdir(public_dir):
-            print('Building site...')
-            subprocess.run(
-                ['hugo', '--minify', '--baseURL', 'https://f4inx.github.io/'],
-                cwd=SCRIPT_DIR, check=True,
-            )
+    elif not args.ci and not os.path.isdir(public_dir):
+        print('Building site...')
+        subprocess.run(
+            ['hugo', '--minify', '--baseURL', 'https://f4inx.github.io/'],
+            cwd=SCRIPT_DIR, check=True,
+        )
+    return server_url
 
-    # Run LinkChecker via Python API
-    if server_url:
-        entry_url = server_url
-    else:
-        entry_url = public_dir + '/'
-    rows, row_times = run_linkchecker(public_dir, ignore_entries,
-                                      entry_url=entry_url, base_url=server_url,
-                                      ca_bundle=ca_bundle)
 
-    if not rows:
-        print('Error: LinkChecker did not produce any results.', file=sys.stderr)
-        sys.exit(1)
+def run_recheck(rows, config, fresh_cached, cache, recheck_rate):
+    """Recheck filtered/errored URLs with primp (browser impersonation).
 
-    # Recheck filtered URLs matching recheck patterns, plus URLs that
-    # errored in the main run, using primp (browser impersonation).
-    # Error URLs are rechecked regardless of patterns so that
-    # Cloudflare-protected targets are detected and cached instead of
-    # failing CI until a pattern is added by hand.
-    recheck_results = []
-    recheck_log = []
-    if config['recheck']:
-        filtered_urls = extract_ignored_urls(rows, config['silent'],
-                                             cached_urls=fresh_cached)
-        urls_to_recheck = {u for u in filtered_urls
-                           if any(p.search(u) for p in config['recheck'])}
-        urls_to_recheck |= {r.base_url for r in rows
-                            if _is_error(r) and r.base_url}
-        if urls_to_recheck:
-            _, recheck_results, recheck_log = recheck_urls(
-                sorted(urls_to_recheck),
-                rate=recheck_rate,
-                insecure_ssl=config['insecure_ssl'])
-            # Verify bot-blocked links against their host's current
-            # sitemap (see link-checker-fallback.md).
-            recheck_results = verify_blocked_with_sitemaps(
-                recheck_results, cache, config, rate=recheck_rate)
+    Error URLs are rechecked regardless of patterns so that
+    Cloudflare-protected targets are detected and cached instead of
+    failing CI until a pattern is added by hand. Returns (results, log).
+    """
+    if not config['recheck']:
+        return [], []
+    filtered_urls = extract_ignored_urls(rows, config['silent'],
+                                        cached_urls=fresh_cached)
+    urls_to_recheck = {u for u in filtered_urls
+                       if any(p.search(u) for p in config['recheck'])}
+    urls_to_recheck |= {r.base_url for r in rows
+                        if _is_error(r) and r.base_url}
+    if not urls_to_recheck:
+        return [], []
+    _, results, log = recheck_urls(
+        sorted(urls_to_recheck),
+        rate=recheck_rate,
+        insecure_ssl=config['insecure_ssl'])
+    # Verify bot-blocked links against their host's current
+    # sitemap (see link-checker-fallback.md).
+    results = verify_blocked_with_sitemaps(results, cache, config,
+                                            rate=recheck_rate)
+    return results, log
 
-    # Print summary to stdout and, in CI, to GITHUB_STEP_SUMMARY
+
+def write_outputs(args, rows, row_times, recheck_results, recheck_log,
+                  config, fresh_cached, cache):
+    """Print the summary (stdout + GITHUB_STEP_SUMMARY in CI) and write
+    the failure/check reports and the --ignored file. Returns stats."""
     step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
     public_ip = fetch_public_ip() if args.ci else None
     if public_ip:
@@ -1578,8 +1560,8 @@ def main():
                               public_ip=public_ip, recheck_results=recheck_results,
                               cache=cache)
 
-    # Write a diagnostics report for failing URLs; the CI workflow
-    # uploads it as an artifact for manual inspection.
+    # Diagnostics report for failing URLs; the CI workflow uploads it as
+    # an artifact for manual inspection.
     failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
     n_fail = write_failure_report(rows, failure_log)
     print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
@@ -1588,7 +1570,6 @@ def main():
                                 recheck_log=recheck_log)
     print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
-    # Extract ignored URLs if requested
     if args.ignored:
         urls = extract_ignored_urls(rows, config['silent'],
                                     cached_urls=fresh_cached)
@@ -1597,50 +1578,86 @@ def main():
                 f.write(url + '\n')
         print(f'Ignored URLs written to {args.ignored}')
         print(f'Ignored: {len(urls)}')
+    return stats
 
-    # Update and save the cache with freshly checked external links
-    if use_cache:
-        now = datetime.now()
-        update_cache(cache, rows, now, ttl_range=config['cache_ttl_range'],
-                     rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
-        # Add successfully rechecked URLs to the cache
-        for r in recheck_results:
-            if r.ok:
-                cache[r.url] = {
-                    'result': str(r.status),
-                    'cached_at': now.isoformat(),
-                    'ttl_hours': random.uniform(*config['cache_ttl_range']),
-                }
-            elif r.block:
-                entry = {
-                    'result': str(r.status),
-                    'cached_at': now.isoformat(),
-                    r.block: True,
-                    'ttl_hours': random.uniform(*config['bot_cache_ttl_range']),
-                }
-                if r.sitemap:
-                    # Listed in the host's current sitemap: the link is
-                    # verified alive, so re-verify on the success cadence.
-                    entry['sitemap_verified'] = True
-                    entry['ttl_hours'] = random.uniform(
-                        *config['cache_ttl_range'])
-                cache[r.url] = entry
-            elif r.status in (429, 503):
-                # Transient rate-limit (e.g. web.archive.org throttling the
-                # runner IP, x-rl: 0): cache as rate-limited with a short
-                # TTL so it is re-verified on a later run instead of
-                # failing every run.
-                cache[r.url] = {
-                    'result': str(r.status),
-                    'cached_at': now.isoformat(),
-                    'rate_limited': True,
-                    'ttl_hours': config['rate_limit_recheck_ttl_hours'],
-                }
-        cache = prune_cache(cache)
-        save_cache(cache_path, cache)
-        checked = len(rows) - stats['cached']
-        print(f'Cache: {len(cache)} entries saved to {cache_path} '
-              f'({checked} links checked this run)')
+
+def update_and_save_cache(cache, cache_path, rows, recheck_results,
+                          config, n_cached):
+    """Fold this run's results into the cache, prune and save it."""
+    if cache_path is None:
+        return
+    now = datetime.now()
+    update_cache(cache, rows, now, ttl_range=config['cache_ttl_range'],
+                 rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
+    # Add successfully rechecked URLs to the cache
+    for r in recheck_results:
+        if r.ok:
+            cache[r.url] = {
+                'result': str(r.status),
+                'cached_at': now.isoformat(),
+                'ttl_hours': random.uniform(*config['cache_ttl_range']),
+            }
+        elif r.block:
+            entry = {
+                'result': str(r.status),
+                'cached_at': now.isoformat(),
+                r.block: True,
+                'ttl_hours': random.uniform(*config['bot_cache_ttl_range']),
+            }
+            if r.sitemap:
+                # Listed in the host's current sitemap: the link is
+                # verified alive, so re-verify on the success cadence.
+                entry['sitemap_verified'] = True
+                entry['ttl_hours'] = random.uniform(
+                    *config['cache_ttl_range'])
+            cache[r.url] = entry
+        elif r.status in (429, 503):
+            # Transient rate-limit (e.g. web.archive.org throttling the
+            # runner IP, x-rl: 0): cache as rate-limited with a short
+            # TTL so it is re-verified on a later run instead of
+            # failing every run.
+            cache[r.url] = {
+                'result': str(r.status),
+                'cached_at': now.isoformat(),
+                'rate_limited': True,
+                'ttl_hours': config['rate_limit_recheck_ttl_hours'],
+            }
+    cache = prune_cache(cache)
+    save_cache(cache_path, cache)
+    checked = len(rows) - n_cached
+    print(f'Cache: {len(cache)} entries saved to {cache_path} '
+          f'({checked} links checked this run)')
+
+
+def main():
+    args = parse_args()
+    base_dir, public_dir, config_path = resolve_paths(args)
+    ca_bundle = setup_ca_bundle(base_dir)
+    config = load_config(config_path)
+
+    # The recheck rate comes from the config file unless overridden
+    # on the command line.
+    recheck_rate = args.recheck_rate
+    if recheck_rate is None:
+        recheck_rate = config['recheck_rate']
+
+    ignore_entries, cache, cache_path, fresh_cached = prepare_cache(
+        args, base_dir, config)
+    server_url = resolve_server(args, public_dir)
+    entry_url = server_url if server_url else public_dir + '/'
+    rows, row_times = run_linkchecker(public_dir, ignore_entries,
+                                      entry_url=entry_url, base_url=server_url,
+                                      ca_bundle=ca_bundle)
+    if not rows:
+        print('Error: LinkChecker did not produce any results.', file=sys.stderr)
+        sys.exit(1)
+
+    recheck_results, recheck_log = run_recheck(rows, config, fresh_cached,
+                                                 cache, recheck_rate)
+    stats = write_outputs(args, rows, row_times, recheck_results, recheck_log,
+                         config, fresh_cached, cache)
+    update_and_save_cache(cache, cache_path, rows, recheck_results, config,
+                          stats['cached'])
 
     # Fail CI on errors only; warnings are reported in the summary but
     # do not fail the job (a failing job mails the owner without details).
