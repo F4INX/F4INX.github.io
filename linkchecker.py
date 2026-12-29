@@ -733,8 +733,8 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
 
 
 def _recheck_one(url, primary_client, get_retry_client, log):
-    """Recheck a single URL. Returns a (url, status, ok, block, sitemap)
-    tuple (sitemap is None here; it is filled in by
+    """Recheck a single URL. Returns a RecheckResult named tuple
+    (sitemap is None here; it is filled in by
     verify_blocked_with_sitemaps) and appends the final verdict to log.
     """
     response = _fetch_with_retry(url, primary_client, get_retry_client, log)
