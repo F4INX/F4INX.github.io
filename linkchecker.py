@@ -664,6 +664,54 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     return min(delay * 1.5, cap)
 
 
+def _fetch_with_retry(url, primary_client, get_retry_client, log):
+    """GET url with the primary client, falling back to the Safari retry
+    client when the primary raises (some sites, e.g. edn.com, reset
+    connections for the Chrome fingerprint), and retry 503s up to 3 times
+    with the server-provided delay (Retry-After or Wayback's refresh
+    header; snapshots still being fetched answer 503 and succeed shortly
+    after). Logs every attempt. Returns the final response, or None when
+    all attempts failed.
+    """
+    response = None
+    for attempt in range(3):
+        for client in (primary_client, get_retry_client()):
+            try:
+                response = client.get(url, timeout=30)
+                break
+            except Exception:
+                response = None
+        # Log every attempt, not just the final one.
+        if response is None:
+            log.append((datetime.now().isoformat(), url, None,
+                        False, None, None, attempt + 1))
+            break
+        log.append((datetime.now().isoformat(), url,
+                    response.status_code, None, None,
+                    dict(response.headers), attempt + 1))
+        if response.status_code != 503 or attempt == 2:
+            break
+        time.sleep(_server_retry_delay(response.headers))
+    return response
+
+
+def _recheck_one(url, primary_client, get_retry_client, log):
+    """Recheck a single URL. Returns a (url, status, ok, block, sitemap)
+    tuple (sitemap is None here; it is filled in by
+    verify_blocked_with_sitemaps) and appends the final verdict to log.
+    """
+    response = _fetch_with_retry(url, primary_client, get_retry_client, log)
+    if response is None:
+        result = (url, None, False, None, None)
+    else:
+        status = response.status_code
+        block = _is_bot_block(status, dict(response.headers), response.text)
+        result = (url, status, 200 <= status < 400, block, None)
+    log.append((datetime.now().isoformat(), result[0], result[1], result[2],
+                result[3], dict(response.headers) if response else None))
+    return result
+
+
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
@@ -703,8 +751,17 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     insecure_client = None
     # Some sites reset connections for the Chrome fingerprint (e.g.
     # edn.com); requests that fail are retried once with a Safari
-    # fingerprint before giving up.
+    # fingerprint before giving up. The client is created lazily and
+    # reused across URLs.
     retry_client = None
+
+    def get_retry_client():
+        nonlocal retry_client
+        if retry_client is None:
+            retry_client = primp.Client(impersonate="safari",
+                                        follow_redirects=True)
+        return retry_client
+
     delay = 1.0 / rate if rate > 0 else 0.0
 
     for i, url in enumerate(sorted(urls)):
@@ -718,55 +775,20 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                                                verify=False)
             use_client = insecure_client
         try:
-            response = None
-            # Retry 503s with the server-provided delay (Retry-After or
-            # Wayback's refresh header); snapshots still being fetched
-            # answer 503 and succeed shortly after.
-            for attempt in range(3):
-                try:
-                    try:
-                        response = use_client.get(url, timeout=30)
-                    except Exception:
-                        if retry_client is None:
-                            retry_client = primp.Client(impersonate="safari",
-                                                        follow_redirects=True)
-                        response = retry_client.get(url, timeout=30)
-                except Exception:
-                    response = None
-                # Log every attempt, not just the final one.
-                if response is None:
-                    log.append((datetime.now().isoformat(), url, None,
-                                False, None, None, attempt + 1))
-                    break
-                log.append((datetime.now().isoformat(), url,
-                            response.status_code, None, None,
-                            dict(response.headers), attempt + 1))
-                if response.status_code != 503 or attempt == 2:
-                    break
-                time.sleep(_server_retry_delay(response.headers))
-            if response is None:
-                results.append((url, None, False, None, None))
-                fail_count += 1
-                continue
-            status = response.status_code
-            headers = dict(response.headers)
-            block = _is_bot_block(status, headers, response.text)
-            ok = 200 <= status < 400
-            results.append((url, status, ok, block, None))
-            log.append((datetime.now().isoformat(), url, status, ok, block,
-                        dict(response.headers)))
-            if block == 'cloudflare':
-                cloudflare_count += 1
-            elif block == 'akamai':
-                akamai_count += 1
-            elif ok:
-                ok_count += 1
-            else:
-                fail_count += 1
+            result = _recheck_one(url, use_client, get_retry_client, log)
         except Exception:
-            results.append((url, None, False, None, None))
+            result = (url, None, False, None, None)
             log.append((datetime.now().isoformat(), url, None, False, None,
                         None))
+        results.append(result)
+        _, status, ok, block, _ = result
+        if block == 'cloudflare':
+            cloudflare_count += 1
+        elif block == 'akamai':
+            akamai_count += 1
+        elif ok:
+            ok_count += 1
+        else:
             fail_count += 1
 
     lines.append('### Rechecked links (primp, browser impersonation)')
