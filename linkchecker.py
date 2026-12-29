@@ -199,23 +199,50 @@ def fetch_public_ip(timeout=5):
     return f'IPv4: {ipv4 or "none"} | IPv6: {ipv6 or "none"}'
 
 
-def _parse_ttl_range(value, key, default):
-    """Parse a [min, max] TTL range in days from the config file.
+def _parse_float(vars, key, default):
+    """Parse a float config value into result[key]; warn and fall
+    back to the default when the config value is invalid."""
+    result, data, path = vars['result'], vars['data'], vars['path']
+    try:
+        result[key] = float(data.get(key, default))
+    except (TypeError, ValueError):
+        print(f'Warning: invalid {key} in {path}: {data.get(key)!r}, '
+              f'using {default}', file=sys.stderr)
+        result[key] = default
 
-    Returns the range in hours, or the default (also in hours) when the
-    value is missing or invalid.
-    """
+
+def _parse_ttl_range(vars, key, default):
+    """Parse a [min, max] TTL range in days into result[key], in
+    hours; fall back to the default (hours) when missing/invalid."""
+    result, data, path = vars['result'], vars['data'], vars['path']
+    value = data.get(key)
     if value is None:
-        return default
+        result[key] = default
+        return
     try:
         lo, hi = (float(v) for v in value)
         if lo <= 0 or hi < lo:
             raise ValueError
     except (TypeError, ValueError):
-        print(f'Warning: invalid {key} in config: {value!r}, '
+        print(f'Warning: invalid {key} in {path}: {value!r}, '
               f'using {[d / 24 for d in default]} days', file=sys.stderr)
-        return default
-    return (lo * 24, hi * 24)
+        result[key] = default
+        return
+    result[key] = (lo * 24, hi * 24)
+
+
+def _parse_patterns(vars, section):
+    """Compile the regex patterns of one config section into
+    result[section]; invalid patterns are skipped with a warning."""
+    result, data, path = vars['result'], vars['data'], vars['path']
+    patterns = []
+    for line in data.get(section, []) or []:
+        try:
+            patterns.append(re.compile(line))
+        except re.error as e:
+            print(f'Warning: invalid regex in {path} [{section}]: '
+                  f'{line!r}: {e}', file=sys.stderr)
+    result[section] = patterns
 
 
 def load_config(path):
@@ -228,54 +255,25 @@ def load_config(path):
     and 'rate_limit_cache_ttl_hours', the fixed cache TTL in hours for
     rate-limited links.
     """
-    result = {'ignore': [], 'recheck': [], 'silent': [], 'insecure_ssl': [],
-              'recheck_rate': DEFAULT_RECHECK_RATE,
-              'cache_ttl_range': DEFAULT_CACHE_TTL_RANGE,
-              'bot_cache_ttl_range': DEFAULT_BOT_CACHE_TTL_RANGE,
-              'rate_limit_cache_ttl_hours':
-                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS,
-              'rate_limit_recheck_ttl_hours':
-                  DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}
-    if not path or not os.path.isfile(path):
-        return result
-    with open(path, encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    try:
-        result['recheck_rate'] = float(
-            data.get('recheck_rate', DEFAULT_RECHECK_RATE))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid recheck_rate in {path}: '
-              f'{data.get("recheck_rate")!r}, using {DEFAULT_RECHECK_RATE}',
-              file=sys.stderr)
-    try:
-        result['rate_limit_cache_ttl_hours'] = float(
-            data.get('rate_limit_cache_ttl_hours',
-                     DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid rate_limit_cache_ttl_hours in {path}: '
-              f'{data.get("rate_limit_cache_ttl_hours")!r}, '
-              f'using {DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}',
-              file=sys.stderr)
-    try:
-        result['rate_limit_recheck_ttl_hours'] = float(
-            data.get('rate_limit_recheck_ttl_hours',
-                     DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid rate_limit_recheck_ttl_hours in {path}: '
-              f'{data.get("rate_limit_recheck_ttl_hours")!r}, '
-              f'using {DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}',
-              file=sys.stderr)
-    for key, default in (('cache_ttl_range', DEFAULT_CACHE_TTL_RANGE),
-                         ('bot_cache_ttl_range', DEFAULT_BOT_CACHE_TTL_RANGE)):
-        result[key] = _parse_ttl_range(data.get(key), key, default)
-    for section in ('ignore', 'recheck', 'silent', 'insecure_ssl'):
-        patterns = data.get(section, []) or []
-        for line in patterns:
-            try:
-                result[section].append(re.compile(line))
-            except re.error as e:
-                print(f'Warning: invalid regex in {path} [{section}]: '
-                      f'{line!r}: {e}', file=sys.stderr)
+    result = {}
+    data = {}
+    if path and os.path.isfile(path):
+        with open(path, encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+
+    vars = {'result': result, 'data': data, 'path': path}
+    _parse_float(vars, 'recheck_rate', DEFAULT_RECHECK_RATE)
+    _parse_float(vars, 'rate_limit_cache_ttl_hours',
+                 DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS)
+    _parse_float(vars, 'rate_limit_recheck_ttl_hours',
+                 DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS)
+    _parse_ttl_range(vars, 'cache_ttl_range', DEFAULT_CACHE_TTL_RANGE)
+    _parse_ttl_range(vars, 'bot_cache_ttl_range',
+                     DEFAULT_BOT_CACHE_TTL_RANGE)
+    _parse_patterns(vars, 'ignore')
+    _parse_patterns(vars, 'recheck')
+    _parse_patterns(vars, 'silent')
+    _parse_patterns(vars, 'insecure_ssl')
     return result
 
 
