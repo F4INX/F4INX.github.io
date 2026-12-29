@@ -41,6 +41,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from html import unescape
+from typing import NamedTuple, Optional
 from urllib.parse import unquote, urlparse
 
 import yaml
@@ -664,6 +665,29 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     return min(delay * 1.5, cap)
 
 
+class RecheckResult(NamedTuple):
+    """Outcome of one primp recheck. sitemap is None until
+    verify_blocked_with_sitemaps fills it in for bot-blocked links."""
+    url: str
+    status: Optional[int]
+    ok: bool
+    block: Optional[str]
+    sitemap: Optional[bool] = None
+
+
+class RecheckLogEntry(NamedTuple):
+    """One timestamped recheck log line: a per-attempt entry has
+    attempt set and ok/block None; the final verdict entry has them
+    filled in and attempt None."""
+    ts: str
+    url: str
+    status: Optional[int]
+    ok: Optional[bool]
+    block: Optional[str]
+    headers: Optional[dict] = None
+    attempt: Optional[int] = None
+
+
 def _fetch_with_retry(url, primary_client, get_retry_client, log):
     """GET url with the primary client, falling back to the Safari retry
     client when the primary raises (some sites, e.g. edn.com, reset
@@ -683,12 +707,12 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
                 response = None
         # Log every attempt, not just the final one.
         if response is None:
-            log.append((datetime.now().isoformat(), url, None,
-                        False, None, None, attempt + 1))
+            log.append(RecheckLogEntry(datetime.now().isoformat(), url,
+                                       None, False, None, None, attempt + 1))
             break
-        log.append((datetime.now().isoformat(), url,
-                    response.status_code, None, None,
-                    dict(response.headers), attempt + 1))
+        log.append(RecheckLogEntry(datetime.now().isoformat(), url,
+                                   response.status_code, None, None,
+                                   dict(response.headers), attempt + 1))
         if response.status_code != 503 or attempt == 2:
             break
         time.sleep(_server_retry_delay(response.headers))
@@ -702,13 +726,14 @@ def _recheck_one(url, primary_client, get_retry_client, log):
     """
     response = _fetch_with_retry(url, primary_client, get_retry_client, log)
     if response is None:
-        result = (url, None, False, None, None)
+        result = RecheckResult(url, None, False, None)
     else:
         status = response.status_code
         block = _is_bot_block(status, dict(response.headers), response.text)
-        result = (url, status, 200 <= status < 400, block, None)
-    log.append((datetime.now().isoformat(), result[0], result[1], result[2],
-                result[3], dict(response.headers) if response else None))
+        result = RecheckResult(url, status, 200 <= status < 400, block)
+    log.append(RecheckLogEntry(datetime.now().isoformat(), result.url,
+                               result.status, result.ok, result.block,
+                               dict(response.headers) if response else None))
     return result
 
 
@@ -720,9 +745,9 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     retried once with a Safari fingerprint (some sites, e.g. edn.com,
     reset connections for Chrome but answer Safari). Returns (lines,
     results, log) where lines is a list of strings
-    for the summary, results is a list of (url, status_code, ok,
-    block, sitemap) tuples, and log holds one timestamped entry per
-    fetch attempt plus one final verdict per URL. ok is True for
+    for the summary, results is a list of RecheckResult named tuples,
+    and log holds RecheckLogEntry entries (one per fetch attempt plus
+    one final verdict per URL). ok is True for
     2xx/3xx status codes. block is
     the kind of bot-protection block detected ('cloudflare' or 'akamai'),
     or None. sitemap is None here; it is filled in by
@@ -779,9 +804,9 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
         try:
             result = _recheck_one(url, use_client, get_retry_client, log)
         except Exception:
-            result = (url, None, False, None, None)
-            log.append((datetime.now().isoformat(), url, None, False, None,
-                        None))
+            result = RecheckResult(url, None, False, None)
+            log.append(RecheckLogEntry(datetime.now().isoformat(), url, None,
+                                       False, None, None))
         results.append(result)
         _, status, ok, block, _ = result
         if block == 'cloudflare':
@@ -940,8 +965,8 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
     fetched within a size budget and each blocked URL is checked for
     membership: a hit means the site itself lists the link right now.
 
-    Takes recheck results as (url, status, ok, block, sitemap) tuples
-    and returns new tuples where sitemap is True (listed in the host's
+    Takes recheck results as RecheckResult named tuples
+    and returns new ones where sitemap is True (listed in the host's
     current sitemap), False (checked, not listed), or None (no sitemap
     check) for blocked links.
     """
@@ -997,7 +1022,7 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
             sitemap = False
         else:
             sitemap = None
-        results.append((url, status, ok, block, sitemap))
+        results.append(RecheckResult(url, status, ok, block, sitemap))
     return results
 
 
@@ -1069,14 +1094,14 @@ def write_check_report(rows, path, times=None, recheck_log=None):
         if recheck_log:
             f.write('\n## Primps rechecks\n\n')
             for entry in recheck_log:
-                ts, url, status, ok, block = entry[:5]
-                headers = entry[5] if len(entry) > 5 else None
-                attempt = entry[6] if len(entry) > 6 else None
-                verdict = ('ok' if ok else ('blocked:' + block if block
-                                            else 'error'))
-                suffix = f' [attempt {attempt}]' if attempt else ''
-                f.write(f'{ts}  {url}  ->  {status} ({verdict}){suffix}\n')
-                for k, v in (headers or {}).items():
+                verdict = ('ok' if entry.ok else
+                           ('blocked:' + entry.block if entry.block
+                            else 'error'))
+                suffix = (f' [attempt {entry.attempt}]' if entry.attempt
+                          else '')
+                f.write(f'{entry.ts}  {entry.url}  ->  {entry.status} '
+                        f'({verdict}){suffix}\n')
+                for k, v in (entry.headers or {}).items():
                     f.write(f'    {k}: {v}\n')
     return len(rows)
 
