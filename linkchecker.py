@@ -666,7 +666,7 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     return min(delay * 1.5, cap)
 
 
-@dataclass
+@dataclass(frozen=True)
 class RecheckResult:
     """Outcome of one primp recheck. sitemap is None until
     verify_blocked_with_sitemaps fills it in for bot-blocked links.
@@ -682,7 +682,7 @@ class RecheckResult:
     sitemap: Optional[bool] = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class RecheckLogEntry:
     """One timestamped recheck log line: a per-attempt entry has
     attempt set and ok/block None; the final verdict entry has them
@@ -698,7 +698,7 @@ class RecheckLogEntry:
 
 class LazyClient:
     """Lazily create a primp.Client with the given impersonation
-    settings on first .get(), then reuse it."""
+    settings on first use, then reuse it."""
     def __init__(self, **client_kwargs):
         self._client_kwargs = client_kwargs
         self._client = None
@@ -708,6 +708,9 @@ class LazyClient:
             import primp
             self._client = primp.Client(**self._client_kwargs)
         return self._client
+
+    def fetch(self, url, timeout=30):
+        return self.get().get(url, timeout=timeout)
 
 
 def _fetch_with_retry(url, primary_client, retry_client, log):
@@ -726,7 +729,7 @@ def _fetch_with_retry(url, primary_client, retry_client, log):
         # only created when the primary actually fails.
         for client in (primary_client, retry_client):
             try:
-                response = client.get().get(url, timeout=30)
+                response = client.fetch(url, timeout=30)
                 break
             except Exception:
                 response = None
