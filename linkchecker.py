@@ -707,12 +707,25 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
                 response = None
         # Log every attempt, not just the final one.
         if response is None:
-            log.append(RecheckLogEntry(datetime.now().isoformat(), url,
-                                       None, False, None, None, attempt + 1))
+            log.append(RecheckLogEntry(
+                ts=datetime.now().isoformat(),
+                url=url,
+                status=None,
+                ok=False,
+                block=None,
+                headers=None,
+                attempt=attempt + 1
+            ))
             break
-        log.append(RecheckLogEntry(datetime.now().isoformat(), url,
-                                   response.status_code, None, None,
-                                   dict(response.headers), attempt + 1))
+        log.append(RecheckLogEntry(
+            ts=datetime.now().isoformat(),
+            url=url,
+            status=response.status_code,
+            ok=None,
+            block=None,
+            headers=dict(response.headers),
+            attempt=attempt + 1
+        ))
         if response.status_code != 503 or attempt == 2:
             break
         time.sleep(_server_retry_delay(response.headers))
@@ -726,14 +739,24 @@ def _recheck_one(url, primary_client, get_retry_client, log):
     """
     response = _fetch_with_retry(url, primary_client, get_retry_client, log)
     if response is None:
-        result = RecheckResult(url, None, False, None)
+        result = RecheckResult(url=url, status=None, ok=False, block=None)
     else:
         status = response.status_code
         block = _is_bot_block(status, dict(response.headers), response.text)
-        result = RecheckResult(url, status, 200 <= status < 400, block)
-    log.append(RecheckLogEntry(datetime.now().isoformat(), result.url,
-                               result.status, result.ok, result.block,
-                               dict(response.headers) if response else None))
+        result = RecheckResult(
+            url=url,
+            status=status,
+            ok=200 <= status < 400,
+            block=block
+        )
+    log.append(RecheckLogEntry(
+        ts=datetime.now().isoformat(),
+        url=result.url,
+        status=result.status,
+        ok=result.ok,
+        block=result.block,
+        headers=(dict(response.headers) if response else None)
+    ))
     return result
 
 
@@ -804,9 +827,15 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
         try:
             result = _recheck_one(url, use_client, get_retry_client, log)
         except Exception:
-            result = RecheckResult(url, None, False, None)
-            log.append(RecheckLogEntry(datetime.now().isoformat(), url, None,
-                                       False, None, None))
+            result = RecheckResult(url=url, status=None, ok=False, block=None)
+            log.append(RecheckLogEntry(
+                ts=datetime.now().isoformat(),
+                url=url,
+                status=None,
+                ok=False,
+                block=None,
+                headers=None
+            ))
         results.append(result)
         _, status, ok, block, _ = result
         if block == 'cloudflare':
@@ -1022,7 +1051,13 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
             sitemap = False
         else:
             sitemap = None
-        results.append(RecheckResult(url, status, ok, block, sitemap))
+        results.append(RecheckResult(
+            url=url,
+            status=status,
+            ok=ok,
+            block=block,
+            sitemap=sitemap
+        ))
     return results
 
 
