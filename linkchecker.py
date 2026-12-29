@@ -176,32 +176,27 @@ def probe_server(port=DEFAULT_SERVER_PORT, timeout=2):
         return None
 
 
+def _fetch_one_ip(url, timeout):
+    """Fetch one public-IP endpoint. Returns the IP string, or None."""
+    try:
+        return urllib.request.urlopen(
+            url, timeout=timeout).read().decode().strip()
+    except (urllib.error.URLError, OSError):
+        return None
+    except Exception as e:
+        _report_unexpected(e, f'while fetching {url}')
+        return None
+
+
 def fetch_public_ip(timeout=5):
     """Fetch the runner's public IPv4 and IPv6 addresses.
 
-    Returns a string suitable for display in the summary, or None if
-    the lookups fail.
+    Returns a string suitable for display in the summary, with 'none'
+    for a family whose lookup failed.
     """
-    ipv4 = None
-    ipv6 = None
-    try:
-        ipv4 = urllib.request.urlopen(
-            'https://api.ipify.org', timeout=timeout).read().decode().strip()
-    except (urllib.error.URLError, OSError):
-        pass
-    except Exception as e:
-        _report_unexpected(e, 'while fetching the public IPv4')
-    try:
-        ipv6 = urllib.request.urlopen(
-            'https://api6.ipify.org', timeout=timeout).read().decode().strip()
-    except (urllib.error.URLError, OSError):
-        pass
-    except Exception as e:
-        _report_unexpected(e, 'while fetching the public IPv6')
-    parts = []
-    parts.append(f'IPv4: {ipv4 or "none"}')
-    parts.append(f'IPv6: {ipv6 or "none"}')
-    return ' | '.join(parts)
+    ipv4 = _fetch_one_ip('https://api.ipify.org', timeout)
+    ipv6 = _fetch_one_ip('https://api6.ipify.org', timeout)
+    return f'IPv4: {ipv4 or "none"} | IPv6: {ipv6 or "none"}'
 
 
 def _parse_ttl_range(value, key, default):
