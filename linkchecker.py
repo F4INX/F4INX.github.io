@@ -719,9 +719,11 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     protection. Requests that fail with the Chrome fingerprint are
     retried once with a Safari fingerprint (some sites, e.g. edn.com,
     reset connections for Chrome but answer Safari). Returns (lines,
-    results) where lines is a list of strings
-    for the summary, and results is a list of (url, status_code, ok,
-    block, sitemap) tuples. ok is True for 2xx/3xx status codes. block is
+    results, log) where lines is a list of strings
+    for the summary, results is a list of (url, status_code, ok,
+    block, sitemap) tuples, and log holds one timestamped entry per
+    fetch attempt plus one final verdict per URL. ok is True for
+    2xx/3xx status codes. block is
     the kind of bot-protection block detected ('cloudflare' or 'akamai'),
     or None. sitemap is None here; it is filled in by
     verify_blocked_with_sitemaps for blocked links.

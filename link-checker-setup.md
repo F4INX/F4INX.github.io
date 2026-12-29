@@ -55,9 +55,11 @@ Scalar settings:
   throttled, not that the link is dead, so the result is cached (168,
   i.e. 7 days) instead of failing CI on every daily run. Cached
   rate-limited links are listed under "Rate-limited (cached)" in the
-  summary so they stay visible. Scope note: only the main LinkChecker
-  run caches 429s this way — a 429 returned during the primp recheck
-  is not cached and simply counts as a recheck failure
+  summary so they stay visible. A 429 or 503 returned during the
+  primp recheck is also cached as rate-limited, but under
+  `rate_limit_recheck_ttl_hours` (24) instead, since those limits
+  reset in hours rather than days; both are reported as warnings,
+  not errors
 
 Other settings are set directly in code:
 
@@ -76,8 +78,7 @@ primp (browser impersonation). Notable entries:
   (Akamai bot protection, silent redirects)
 - `recheck`: `www.analog.com` (Akamai blocks article pages for datacenter
   IPs), `www.edn.com`, `www.everythingrf.com` (Cloudflare),
-  `product.tdk.com`, `upload.wikimedia.org` (rate limits),
-  `web.archive.org`, `www.researchgate.net` (Cloudflare),
+  `product.tdk.com`, `web.archive.org`, `www.researchgate.net` (Cloudflare),
   `www.hindawi.com` (Cloudflare), `electronics.stackexchange.com`
   (Cloudflare), `mcalc.sourceforge.net` (Cloudflare),
   `dx.doi.org/10.1155/2013/232317` (DOI redirect to a Cloudflare-protected
