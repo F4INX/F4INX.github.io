@@ -40,8 +40,9 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from dataclasses import dataclass
 from html import unescape
-from typing import NamedTuple, Optional
+from typing import Optional
 from urllib.parse import unquote, urlparse
 
 import yaml
@@ -665,9 +666,15 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     return min(delay * 1.5, cap)
 
 
-class RecheckResult(NamedTuple):
+@dataclass
+class RecheckResult:
     """Outcome of one primp recheck. sitemap is None until
-    verify_blocked_with_sitemaps fills it in for bot-blocked links."""
+    verify_blocked_with_sitemaps fills it in for bot-blocked links.
+
+    Dataclasses are used instead of NamedTuples for these records (see
+    link-checker-setup.md): attribute access reads better at the many
+    consumption sites than positional unpacking.
+    """
     url: str
     status: Optional[int]
     ok: bool
@@ -675,7 +682,8 @@ class RecheckResult(NamedTuple):
     sitemap: Optional[bool] = None
 
 
-class RecheckLogEntry(NamedTuple):
+@dataclass
+class RecheckLogEntry:
     """One timestamped recheck log line: a per-attempt entry has
     attempt set and ok/block None; the final verdict entry has them
     filled in and attempt None."""
@@ -733,7 +741,7 @@ def _fetch_with_retry(url, primary_client, get_retry_client, log):
 
 
 def _recheck_one(url, primary_client, get_retry_client, log):
-    """Recheck a single URL. Returns a RecheckResult named tuple
+    """Recheck a single URL. Returns a RecheckResult dataclass
     (sitemap is None here; it is filled in by
     verify_blocked_with_sitemaps) and appends the final verdict to log.
     """
@@ -768,7 +776,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     retried once with a Safari fingerprint (some sites, e.g. edn.com,
     reset connections for Chrome but answer Safari). Returns (lines,
     results, log) where lines is a list of strings
-    for the summary, results is a list of RecheckResult named tuples,
+    for the summary, results is a list of RecheckResult dataclasses,
     and log holds RecheckLogEntry entries (one per fetch attempt plus
     one final verdict per URL). ok is True for
     2xx/3xx status codes. block is
@@ -837,12 +845,11 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
                 headers=None
             ))
         results.append(result)
-        _, status, ok, block, _ = result
-        if block == 'cloudflare':
+        if result.block == 'cloudflare':
             cloudflare_count += 1
-        elif block == 'akamai':
+        elif result.block == 'akamai':
             akamai_count += 1
-        elif ok:
+        elif result.ok:
             ok_count += 1
         else:
             fail_count += 1
@@ -859,17 +866,17 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
         lines.append(f'| 🛡️ Akamai | {akamai_count:>5} |')
     lines.append('')
 
-    for url, status, ok, block, _ in results:
-        if block:
-            lines.append(f'- 🛡️ {status} {url}')
-        elif ok:
-            lines.append(f'- ✅ {status} {url}')
-        elif status in (429, 503):
-            lines.append(f'- ⏳ {status} {url} (cached as rate-limited)')
-        elif status is not None:
-            lines.append(f'- ❌ {status} {url}')
+    for r in results:
+        if r.block:
+            lines.append(f'- 🛡️ {r.status} {r.url}')
+        elif r.ok:
+            lines.append(f'- ✅ {r.status} {r.url}')
+        elif r.status in (429, 503):
+            lines.append(f'- ⏳ {r.status} {r.url} (cached as rate-limited)')
+        elif r.status is not None:
+            lines.append(f'- ❌ {r.status} {r.url}')
         else:
-            lines.append(f'- ❌ (exception) {url}')
+            lines.append(f'- ❌ (exception) {r.url}')
 
     lines.append('')
     return lines, results, log
@@ -994,17 +1001,17 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
     fetched within a size budget and each blocked URL is checked for
     membership: a hit means the site itself lists the link right now.
 
-    Takes recheck results as RecheckResult named tuples
+    Takes recheck results as RecheckResult dataclasses
     and returns new ones where sitemap is True (listed in the host's
     current sitemap), False (checked, not listed), or None (no sitemap
     check) for blocked links.
     """
     blocked_by_host = {}
-    for url, status, ok, block, _ in recheck_results:
-        if block:
-            host = urlparse(url).hostname
+    for r in recheck_results:
+        if r.block:
+            host = urlparse(r.url).hostname
             if host:
-                blocked_by_host.setdefault(host, []).append(url)
+                blocked_by_host.setdefault(host, []).append(r.url)
     if not blocked_by_host:
         return list(recheck_results)
     try:
@@ -1044,18 +1051,18 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
                 verified.add(u)
 
     results = []
-    for url, status, ok, block, _ in recheck_results:
-        if block and url in verified:
+    for r in recheck_results:
+        if r.block and r.url in verified:
             sitemap = True
-        elif block and url in checked:
+        elif r.block and r.url in checked:
             sitemap = False
         else:
             sitemap = None
         results.append(RecheckResult(
-            url=url,
-            status=status,
-            ok=ok,
-            block=block,
+            url=r.url,
+            status=r.status,
+            ok=r.ok,
+            block=r.block,
             sitemap=sitemap
         ))
     return results
@@ -1150,9 +1157,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     # separately.
     recovered = set()
     if recheck_results:
-        for url, status, ok, block, _ in recheck_results:
-            if ok or block:
-                recovered.add(url)
+        for r in recheck_results:
+            if r.ok or r.block:
+                recovered.add(r.url)
     stats = count_status(rows, cached_urls=cached_urls, cache=cache,
                          recovered=recovered)
 
@@ -1164,17 +1171,17 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     recheck_akamai = 0
     recheck_sitemap = 0
     if recheck_results:
-        for url, status, ok, block, sitemap in recheck_results:
-            if block:
-                if sitemap:
+        for r in recheck_results:
+            if r.block:
+                if r.sitemap:
                     recheck_sitemap += 1
-                elif block == 'cloudflare':
+                elif r.block == 'cloudflare':
                     recheck_cloudflare += 1
                 else:
                     recheck_akamai += 1
-            elif ok:
+            elif r.ok:
                 recheck_ok += 1
-            elif status in (429, 503):
+            elif r.status in (429, 503):
                 # Transient rate-limit (cached as rate-limited): a
                 # warning, not an error.
                 recheck_rate_limited += 1
@@ -1209,8 +1216,8 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     # Build set of rechecked URLs to exclude from filtered list
     recheck_urls_set = set()
     if recheck_results:
-        for url, status, ok, block, _ in recheck_results:
-            recheck_urls_set.add(url)
+        for r in recheck_results:
+            recheck_urls_set.add(r.url)
 
     if public_ip:
         out(f'**Runner IP:** {public_ip}')
@@ -1303,9 +1310,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     # Rechecked links detail (primp)
     if recheck_results:
         # Results that are not bot-protection blocks
-        non_blocked = [(url, status, ok)
-                       for url, status, ok, block, _ in recheck_results
-                       if not block]
+        non_blocked = [(r.url, r.status, r.ok)
+                       for r in recheck_results
+                       if not r.block]
         if non_blocked:
             out('### Rechecked links (primp, browser impersonation)')
             out()
@@ -1321,9 +1328,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             out()
 
         # Cloudflare-blocked results (fresh)
-        cf_results = [(url, status)
-                      for url, status, ok, block, sitemap in recheck_results
-                      if block == 'cloudflare' and not sitemap]
+        cf_results = [(r.url, r.status)
+                      for r in recheck_results
+                      if r.block == 'cloudflare' and not r.sitemap]
         if cf_results:
             out('### Cloudflare-blocked sites (cached 30-45 days)')
             out()
@@ -1332,9 +1339,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             out()
 
         # Akamai-blocked results (fresh)
-        akamai_results = [(url, status)
-                          for url, status, ok, block, sitemap in recheck_results
-                          if block == 'akamai' and not sitemap]
+        akamai_results = [(r.url, r.status)
+                          for r in recheck_results
+                          if r.block == 'akamai' and not r.sitemap]
         if akamai_results:
             out('### Akamai-blocked sites (cached 30-45 days)')
             out()
@@ -1343,9 +1350,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             out()
 
         # Sitemap-verified bot-blocked results (fresh)
-        sitemap_results = [(url, status, block)
-                           for url, status, ok, block, sitemap in recheck_results
-                           if sitemap]
+        sitemap_results = [(r.url, r.status, r.block)
+                           for r in recheck_results
+                           if r.sitemap]
         if sitemap_results:
             out('### Sitemap-verified bot-blocked links (cached 7-14 days)')
             out()
@@ -1568,34 +1575,34 @@ def main():
         update_cache(cache, rows, now, ttl_range=config['cache_ttl_range'],
                      rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
         # Add successfully rechecked URLs to the cache
-        for url, status, ok, block, sitemap in recheck_results:
-            if ok:
-                cache[url] = {
-                    'result': str(status),
+        for r in recheck_results:
+            if r.ok:
+                cache[r.url] = {
+                    'result': str(r.status),
                     'cached_at': now.isoformat(),
                     'ttl_hours': random.uniform(*config['cache_ttl_range']),
                 }
-            elif block:
+            elif r.block:
                 entry = {
-                    'result': str(status),
+                    'result': str(r.status),
                     'cached_at': now.isoformat(),
-                    block: True,
+                    r.block: True,
                     'ttl_hours': random.uniform(*config['bot_cache_ttl_range']),
                 }
-                if sitemap:
+                if r.sitemap:
                     # Listed in the host's current sitemap: the link is
                     # verified alive, so re-verify on the success cadence.
                     entry['sitemap_verified'] = True
                     entry['ttl_hours'] = random.uniform(
                         *config['cache_ttl_range'])
-                cache[url] = entry
-            elif status in (429, 503):
+                cache[r.url] = entry
+            elif r.status in (429, 503):
                 # Transient rate-limit (e.g. web.archive.org throttling the
                 # runner IP, x-rl: 0): cache as rate-limited with a short
                 # TTL so it is re-verified on a later run instead of
                 # failing every run.
-                cache[url] = {
-                    'result': str(status),
+                cache[r.url] = {
+                    'result': str(r.status),
                     'cached_at': now.isoformat(),
                     'rate_limited': True,
                     'ttl_hours': config['rate_limit_recheck_ttl_hours'],

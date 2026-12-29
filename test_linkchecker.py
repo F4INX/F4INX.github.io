@@ -116,8 +116,7 @@ try:
 finally:
     primp.Client = real_client
 
-by_url = {u: (status, ok, block, sitemap)
-          for u, status, ok, block, sitemap in results}
+by_url = {r.url: (r.status, r.ok, r.block, r.sitemap) for r in results}
 check('recheck ok tuple', by_url['https://ok.example/'] == (200, True, None, None))
 check('recheck cloudflare tuple',
       by_url['https://cf.example/'] == (403, False, 'cloudflare', None))
@@ -137,7 +136,8 @@ try:
 finally:
     primp.Client = real_client
 check('chrome-failing url succeeds on safari retry',
-      retry_results == [('https://flaky.example/', 200, True, None, None)])
+      retry_results == [lc.RecheckResult(url='https://flaky.example/',
+                                         status=200, ok=True, block=None)])
 check('retry client was created', FakeClient.instances == 2)
 FakeClient.instances = 0
 primp.Client = FakeClient
@@ -146,7 +146,8 @@ try:
 finally:
     primp.Client = real_client
 check('url failing on both fingerprints is an exception',
-      boom_results == [('https://boom.example/', None, False, None, None)])
+      boom_results == [lc.RecheckResult(url='https://boom.example/',
+                                        status=None, ok=False, block=None)])
 check('retry client reused for second failure', FakeClient.instances == 2)
 
 # --- print_summary: separate Cloudflare/Akamai counts ---
@@ -158,10 +159,13 @@ def collect(s=''):
 
 
 recheck_results = [
-    ('https://ok.example/', 200, True, None, None),
-    ('https://cf.example/', 403, False, 'cloudflare', None),
-    ('https://akamai.example/', 403, False, 'akamai', None),
-    ('https://fail.example/', 404, False, None, None),
+    lc.RecheckResult(url='https://ok.example/', status=200, ok=True, block=None),
+    lc.RecheckResult(url='https://cf.example/', status=403, ok=False,
+                     block='cloudflare'),
+    lc.RecheckResult(url='https://akamai.example/', status=403, ok=False,
+                     block='akamai'),
+    lc.RecheckResult(url='https://fail.example/', status=404, ok=False,
+                     block=None),
 ]
 lc.print_summary([], [], out=collect, recheck_results=recheck_results)
 summary = '\n'.join(out_lines)
@@ -220,8 +224,10 @@ def collect3(s=''):
 
 
 sv_results = [
-    ('https://blocked.example/a.html', 403, False, 'akamai', True),
-    ('https://blocked.example/missing.html', 403, False, 'akamai', False),
+    lc.RecheckResult(url='https://blocked.example/a.html', status=403, ok=False,
+                     block='akamai', sitemap=True),
+    lc.RecheckResult(url='https://blocked.example/missing.html', status=403,
+                     ok=False, block='akamai', sitemap=False),
 ]
 lc.print_summary([], [], out=collect3, recheck_results=sv_results)
 summary3 = '\n'.join(out_lines3)
@@ -326,11 +332,16 @@ cfg = lc.load_config(os.path.join(SCRIPT_DIR, 'linkchecker-config.yaml'))
 
 def make_results():
     return [
-        (f'https://{HOST}/a.html', 403, False, 'akamai', None),
-        (f'https://{HOST}/c.html', 403, False, 'cloudflare', None),
-        (f'https://{HOST}/missing.html', 403, False, 'akamai', None),
-        ('https://ok.example/', 200, True, None, None),
-        ('https://nositemap.example/x', 403, False, 'cloudflare', None),
+        lc.RecheckResult(url=f'https://{HOST}/a.html', status=403, ok=False,
+                         block='akamai'),
+        lc.RecheckResult(url=f'https://{HOST}/c.html', status=403, ok=False,
+                         block='cloudflare'),
+        lc.RecheckResult(url=f'https://{HOST}/missing.html', status=403,
+                         ok=False, block='akamai'),
+        lc.RecheckResult(url='https://ok.example/', status=200, ok=True,
+                         block=None),
+        lc.RecheckResult(url='https://nositemap.example/x', status=403,
+                         ok=False, block='cloudflare'),
     ]
 
 
@@ -340,7 +351,7 @@ try:
     out = lc.verify_blocked_with_sitemaps(make_results(), vcache, cfg, rate=0)
 finally:
     primp.Client = real_client
-by_url = {u: sitemap for u, status, ok, block, sitemap in out}
+by_url = {r.url: r.sitemap for r in out}
 check('sitemap hit (akamai, first child)',
       by_url[f'https://{HOST}/a.html'] is True)
 check('sitemap hit (cloudflare, second child)',
@@ -370,19 +381,21 @@ check('second cycle reuses cached sitemap set',
 check('second cycle still fetches children',
       calls_second.count(f'https://{HOST}/sitemap_a.xml') == 1)
 check('second cycle same verdicts',
-      {u: s for u, s, ok, b, s in out2}
-      == {u: s for u, s, ok, b, s in out})
+      {r.url: r.sitemap for r in out2}
+      == {r.url: r.sitemap for r in out})
 
 # no blocked links -> no fetches at all
 SitemapFakeClient.calls = []
 primp.Client = SitemapFakeClient
 try:
     out3 = lc.verify_blocked_with_sitemaps(
-        [('https://ok.example/', 200, True, None, None)], {}, cfg, rate=0)
+        [lc.RecheckResult(url='https://ok.example/', status=200, ok=True,
+                         block=None)],
+        {}, cfg, rate=0)
 finally:
     primp.Client = real_client
 check('no blocked links means no sitemap fetches',
-      SitemapFakeClient.calls == [] and out3[0][4] is None)
+      SitemapFakeClient.calls == [] and out3[0].sitemap is None)
 
 # size budget: an over-cap child sitemap is not parsed
 big_child = ('<?xml version="1.0"?><urlset>'
@@ -399,13 +412,14 @@ lc.SITEMAP_MAX_BYTES_PER_SITEMAP = 100
 primp.Client = SitemapFakeClient
 try:
     out4 = lc.verify_blocked_with_sitemaps(
-        [(f'https://{HOST}/u0.html', 403, False, 'akamai', None)], {}, cfg,
+        [lc.RecheckResult(url=f'https://{HOST}/u0.html', status=403, ok=False,
+                          block='akamai')], {}, cfg,
         rate=0)
 finally:
     primp.Client = real_client
     lc.SITEMAP_MAX_BYTES_PER_SITEMAP = real_cap
 check('over-cap child sitemap is skipped (miss, never fails)',
-      out4[0][4] is False)
+      out4[0].sitemap is False)
 
 # --- TTL bands (regression) ---
 cache5 = {}

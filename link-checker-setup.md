@@ -68,6 +68,16 @@ Other settings are set directly in code:
 - `localwebroot` — set to the `public/` path in file mode, unused in server mode
 - `useragent` — browser-like User-Agent to avoid 403 bot detection
 
+### Code conventions
+
+- Structured records passed between functions (e.g. `RecheckResult`,
+  `RecheckLogEntry`) are **dataclasses, not NamedTuples** — prefer
+  `@dataclass` for new ones. Attribute access (`r.status`) reads better
+  than positional unpacking at the many consumption sites, and dataclasses
+  can grow methods. Construct them with keyword arguments; keep obvious
+  short calls on one line, and use one argument per line for anything
+  longer or not obvious.
+
 ### Filtered sites
 
 Sites in the `ignore` list are skipped and never rechecked; sites in the
