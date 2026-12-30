@@ -229,10 +229,10 @@ class ParserVars:
     path: Optional[str]
 
 
-def _parse_float(vars, key, default):
+def _parse_float(ctx, key, default):
     """Parse a float config value into result[key]; warn and fall
     back to the default when the config value is invalid."""
-    result, data, path = vars.result, vars.data, vars.path
+    result, data, path = ctx.result, ctx.data, ctx.path
     try:
         result[key] = float(data.get(key, default))
     except (TypeError, ValueError):
@@ -241,10 +241,10 @@ def _parse_float(vars, key, default):
         result[key] = default
 
 
-def _parse_ttl_range(vars, key, default):
+def _parse_ttl_range(ctx, key, default):
     """Parse a [min, max] TTL range in days into result[key], in
     hours; fall back to the default (hours) when missing/invalid."""
-    result, data, path = vars.result, vars.data, vars.path
+    result, data, path = ctx.result, ctx.data, ctx.path
     value = data.get(key)
     if value is None:
         result[key] = default
@@ -261,10 +261,10 @@ def _parse_ttl_range(vars, key, default):
     result[key] = (lo * 24, hi * 24)
 
 
-def _parse_patterns(vars, section):
+def _parse_patterns(ctx, section):
     """Compile the regex patterns of one config section into
     result[section]; invalid patterns are skipped with a warning."""
-    result, data, path = vars.result, vars.data, vars.path
+    result, data, path = ctx.result, ctx.data, ctx.path
     patterns = []
     for line in data.get(section, []) or []:
         try:
@@ -287,19 +287,19 @@ def load_config(path):
         with open(path, encoding='utf-8') as f:
             data = yaml.safe_load(f) or {}
 
-    vars = ParserVars(result=result, data=data, path=path)
-    _parse_float(vars, 'recheck_rate', DEFAULT_RECHECK_RATE)
-    _parse_float(vars, 'rate_limit_cache_ttl_hours',
+    ctx = ParserVars(result=result, data=data, path=path)
+    _parse_float(ctx, 'recheck_rate', DEFAULT_RECHECK_RATE)
+    _parse_float(ctx, 'rate_limit_cache_ttl_hours',
                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS)
-    _parse_float(vars, 'rate_limit_recheck_ttl_hours',
+    _parse_float(ctx, 'rate_limit_recheck_ttl_hours',
                  DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS)
-    _parse_ttl_range(vars, 'cache_ttl_range', DEFAULT_CACHE_TTL_RANGE)
-    _parse_ttl_range(vars, 'bot_cache_ttl_range',
+    _parse_ttl_range(ctx, 'cache_ttl_range', DEFAULT_CACHE_TTL_RANGE)
+    _parse_ttl_range(ctx, 'bot_cache_ttl_range',
                      DEFAULT_BOT_CACHE_TTL_RANGE)
-    _parse_patterns(vars, 'ignore')
-    _parse_patterns(vars, 'recheck')
-    _parse_patterns(vars, 'silent')
-    _parse_patterns(vars, 'insecure_ssl')
+    _parse_patterns(ctx, 'ignore')
+    _parse_patterns(ctx, 'recheck')
+    _parse_patterns(ctx, 'silent')
+    _parse_patterns(ctx, 'insecure_ssl')
     return result
 
 
