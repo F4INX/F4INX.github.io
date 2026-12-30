@@ -330,8 +330,8 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
         ca_bundle (str, optional): PEM file for TLS verification.
 
     Returns:
-        tuple[list[UrlData], list[float]]: the url_data objects and a
-        parallel list of fetch timestamps.
+        CheckRun: .rows are the url_data objects, .times the parallel
+        fetch-timestamp list.
 
     Uses a custom CollectorLogger that collects url_data objects directly,
     eliminating the need for CSV files and text output parsing.
@@ -362,7 +362,8 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
     aggregate_url(aggregate, entry_url or (public_dir + '/'))
     check_urls(aggregate)
 
-    return config['logger'].rows, config['logger'].times
+    return CheckRun(rows=config['logger'].rows,
+                     times=config['logger'].times)
 
 
 def _is_error(ud):
@@ -1643,6 +1644,13 @@ class SitemapSetEntry:
 
 
 @dataclass
+class CheckRun:
+    """Results of one LinkChecker run: rows plus parallel fetch times."""
+    rows: list
+    times: list
+
+
+@dataclass
 class CacheState:
     """Cache-related state threaded through main()."""
     ignore_entries: list
@@ -1738,13 +1746,13 @@ def run_recheck(rows, config, state, recheck_rate):
     return results, log
 
 
-def write_outputs(args, rows, row_times, recheck_results, recheck_log,
+def write_outputs(args, run, recheck_results, recheck_log,
                   config, state):
     """Print the summary (stdout + GITHUB_STEP_SUMMARY in CI) and write
     the failure/check reports and the --ignored file.
 
     Args:
-        row_times (list[float]): Parallel timestamp list from run_linkchecker.
+        run (CheckRun): rows and parallel fetch times from run_linkchecker.
         recheck_log (list[RecheckLogEntry]): Recheck log from run_recheck.
         state (CacheState): Cache state.
 
@@ -1762,13 +1770,13 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
             def out(s=''):
                 print(s, file=sys.stdout)
                 print(s, file=f)
-            stats = print_summary(rows, config.silent, out=out,
+            stats = print_summary(run.rows, config.silent, out=out,
                                   cached_urls=state.fresh_cached,
                                   public_ip=public_ip,
                                   recheck_results=recheck_results,
                                   cache=state.cache)
     else:
-        stats = print_summary(rows, config.silent,
+        stats = print_summary(run.rows, config.silent,
                               cached_urls=state.fresh_cached,
                               public_ip=public_ip,
                               recheck_results=recheck_results,
@@ -1777,15 +1785,15 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
     # Diagnostics report for failing URLs; the CI workflow uploads it as
     # an artifact for manual inspection.
     failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
-    n_fail = write_failure_report(rows, failure_log)
+    n_fail = write_failure_report(run.rows, failure_log)
     print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
     check_log = os.path.join(SCRIPT_DIR, CHECK_LOG_FILE)
-    n_rows = write_check_report(rows, check_log, times=row_times,
+    n_rows = write_check_report(run.rows, check_log, times=run.times,
                                 recheck_log=recheck_log)
     print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
     if args.ignored:
-        urls = extract_ignored_urls(rows, config.silent,
+        urls = extract_ignored_urls(run.rows, config.silent,
                                     cached_urls=state.fresh_cached)
         with open(args.ignored, 'w') as f:
             for url in urls:
@@ -1855,18 +1863,19 @@ def main():
     state = prepare_cache(args, base_dir, config)
     server_url = resolve_server(args, public_dir)
     entry_url = server_url if server_url else public_dir + '/'
-    rows, row_times = run_linkchecker(public_dir, state.ignore_entries,
-                                      entry_url=entry_url, base_url=server_url,
-                                      ca_bundle=ca_bundle)
-    if not rows:
+    run = run_linkchecker(public_dir, state.ignore_entries,
+                          entry_url=entry_url, base_url=server_url,
+                          ca_bundle=ca_bundle)
+    if not run.rows:
         print('Error: LinkChecker did not produce any results.', file=sys.stderr)
         sys.exit(1)
 
-    recheck_results, recheck_log = run_recheck(rows, config, state,
+    recheck_results, recheck_log = run_recheck(run.rows, config, state,
                                                  config.recheck_rate)
-    stats = write_outputs(args, rows, row_times, recheck_results, recheck_log,
+    stats = write_outputs(args, run, recheck_results, recheck_log,
                          config, state)
-    update_and_save_cache(state, rows, recheck_results, config, stats['cached'])
+    update_and_save_cache(state, run.rows, recheck_results, config,
+                          stats['cached'])
 
     # Fail CI on errors only; warnings are reported in the summary but
     # do not fail the job (a failing job mails the owner without details).
