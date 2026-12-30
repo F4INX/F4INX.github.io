@@ -40,7 +40,9 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass, field
 from html import unescape
+from typing import Optional
 from urllib.parse import unquote, urlparse
 
 import yaml
@@ -49,6 +51,17 @@ from linkcheck import configuration
 from linkcheck.cmdline import aggregate_url
 from linkcheck.director import check_urls, get_aggregate
 from linkcheck.logger import _Logger
+
+# Optional dependencies, imported guarded so the script still runs
+# (with reduced functionality) when they are not installed.
+try:
+    import certifi
+except ImportError:
+    certifi = None
+try:
+    import primp
+except ImportError:
+    primp = None
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -91,8 +104,21 @@ USER_AGENT = ('f4inx-site-linkchecker/1.0 '
               '(https://f4inx.github.io; hadrien.theveneau@mailo.com)')
 
 
+def _report_unexpected(e, context):
+    """Report an unexpected exception type without killing the run."""
+    print(f'Warning: unexpected {type(e).__name__} {context}: {e}',
+          file=sys.stderr)
+
+
 def setup_ca_bundle(base_dir):
     """Point requests/urllib3 at a CA bundle extended with extra intermediates.
+
+    Args:
+        base_dir (str): Repo root.
+
+    Returns:
+        str or None: the combined bundle path, or None when no extra
+        intermediates file exists or setup fails.
 
     Some hosts (e.g. web.ece.ucsb.edu) send only their leaf certificate
     and omit the intermediate, so verification fails against a standard
@@ -101,10 +127,9 @@ def setup_ca_bundle(base_dir):
     the cache and exported through REQUESTS_CA_BUNDLE and SSL_CERT_FILE.
     """
     path = os.path.join(base_dir, EXTRA_INTERMEDIATES_FILE)
-    if not os.path.isfile(path):
+    if not os.path.isfile(path) or certifi is None:
         return
     try:
-        import certifi
         with open(certifi.where(), encoding='utf-8') as f:
             bundle = f.read()
         with open(path, encoding='utf-8') as f:
@@ -117,9 +142,12 @@ def setup_ca_bundle(base_dir):
         print(f'CA bundle: using {combined} '
               f'(certifi + {EXTRA_INTERMEDIATES_FILE})')
         return combined
-    except Exception as e:
+    except (ImportError, OSError) as e:
         print(f'Warning: could not set up extended CA bundle: {e}',
               file=sys.stderr)
+        return None
+    except Exception as e:
+        _report_unexpected(e, 'while setting up the CA bundle')
         return None
 
 
@@ -150,120 +178,136 @@ class CollectorLogger(_Logger):
 def probe_server(port=DEFAULT_SERVER_PORT, timeout=2):
     """Check whether a Hugo dev server is reachable on localhost.
 
-    Returns the server URL (e.g. 'http://localhost:1313/') if reachable,
-    None otherwise.
+    Args:
+        port (int): Port to probe.
+        timeout (float): HEAD request timeout in seconds.
+
+    Returns:
+        str or None: the server URL if reachable, else None.
     """
     url = f'http://localhost:{port}/'
     try:
         req = urllib.request.Request(url, method='HEAD')
         urllib.request.urlopen(req, timeout=timeout)
         return url
-    except Exception:
+    except (urllib.error.URLError, OSError):
+        return None
+    except Exception as e:
+        _report_unexpected(e, f'while probing {url}')
+        return None
+
+
+def _fetch_one_ip(url, timeout):
+    """Fetch one public-IP endpoint. Returns the IP string, or None."""
+    try:
+        return urllib.request.urlopen(
+            url, timeout=timeout).read().decode().strip()
+    except (urllib.error.URLError, OSError):
+        return None
+    except Exception as e:
+        _report_unexpected(e, f'while fetching {url}')
         return None
 
 
 def fetch_public_ip(timeout=5):
     """Fetch the runner's public IPv4 and IPv6 addresses.
 
-    Returns a string suitable for display in the summary, or None if
-    the lookups fail.
+    Returns a string suitable for display in the summary, with 'none'
+    for a family whose lookup failed.
     """
-    ipv4 = None
-    ipv6 = None
+    ipv4 = _fetch_one_ip('https://api.ipify.org', timeout)
+    ipv6 = _fetch_one_ip('https://api6.ipify.org', timeout)
+    return f'IPv4: {ipv4 or "none"} | IPv6: {ipv6 or "none"}'
+
+
+@dataclass
+class ParserVars:
+    """Shared context for the config parsers: the CheckerConfig being
+    filled, the raw YAML data, and the config file path for warnings."""
+    result: 'CheckerConfig'
+    data: dict
+    path: Optional[str]
+
+
+def _parse_float(ctx, key, default):
+    """Parse a float config value into result[key]; warn and fall
+    back to the default when the config value is invalid."""
+    result, data, path = ctx.result, ctx.data, ctx.path
     try:
-        ipv4 = urllib.request.urlopen(
-            'https://api.ipify.org', timeout=timeout).read().decode().strip()
-    except Exception:
-        pass
-    try:
-        ipv6 = urllib.request.urlopen(
-            'https://api6.ipify.org', timeout=timeout).read().decode().strip()
-    except Exception:
-        pass
-    parts = []
-    parts.append(f'IPv4: {ipv4 or "none"}')
-    parts.append(f'IPv6: {ipv6 or "none"}')
-    return ' | '.join(parts)
+        result[key] = float(data.get(key, default))
+    except (TypeError, ValueError):
+        print(f'Warning: invalid {key} in {path}: {data.get(key)!r}, '
+              f'using {default}', file=sys.stderr)
+        result[key] = default
 
 
-def _parse_ttl_range(value, key, default):
-    """Parse a [min, max] TTL range in days from the config file.
-
-    Returns the range in hours, or the default (also in hours) when the
-    value is missing or invalid.
-    """
+def _parse_ttl_range(ctx, key, default):
+    """Parse a [min, max] TTL range in days into result[key], in
+    hours; fall back to the default (hours) when missing/invalid."""
+    result, data, path = ctx.result, ctx.data, ctx.path
+    value = data.get(key)
     if value is None:
-        return default
+        result[key] = default
+        return
     try:
         lo, hi = (float(v) for v in value)
         if lo <= 0 or hi < lo:
             raise ValueError
     except (TypeError, ValueError):
-        print(f'Warning: invalid {key} in config: {value!r}, '
+        print(f'Warning: invalid {key} in {path}: {value!r}, '
               f'using {[d / 24 for d in default]} days', file=sys.stderr)
-        return default
-    return (lo * 24, hi * 24)
+        result[key] = default
+        return
+    result[key] = (lo * 24, hi * 24)
+
+
+def _parse_patterns(ctx, section):
+    """Compile the regex patterns of one config section into
+    result[section]; invalid patterns are skipped with a warning."""
+    result, data, path = ctx.result, ctx.data, ctx.path
+    patterns = []
+    for line in data.get(section, []) or []:
+        try:
+            patterns.append(re.compile(line))
+        except re.error as e:
+            print(f'Warning: invalid regex in {path} [{section}]: '
+                  f'{line!r}: {e}', file=sys.stderr)
+    result[section] = patterns
 
 
 def load_config(path):
     """Load link checker configuration from a YAML file.
 
-    Returns a dict with keys 'ignore', 'recheck', 'silent', each a list
-    of compiled regex patterns, 'recheck_rate', the primp recheck rate
-    in requests per second, 'cache_ttl_range' / 'bot_cache_ttl_range',
-    the cache TTL ranges in hours for successful and bot-blocked links,
-    and 'rate_limit_cache_ttl_hours', the fixed cache TTL in hours for
-    rate-limited links.
+    Returns a CheckerConfig with the pattern lists ('ignore',
+    'recheck', 'silent', 'insecure_ssl') and the scalar settings.
     """
-    result = {'ignore': [], 'recheck': [], 'silent': [], 'insecure_ssl': [],
-              'recheck_rate': DEFAULT_RECHECK_RATE,
-              'cache_ttl_range': DEFAULT_CACHE_TTL_RANGE,
-              'bot_cache_ttl_range': DEFAULT_BOT_CACHE_TTL_RANGE,
-              'rate_limit_cache_ttl_hours':
-                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS,
-              'rate_limit_recheck_ttl_hours':
-                  DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}
-    if not path or not os.path.isfile(path):
-        return result
-    with open(path, encoding='utf-8') as f:
-        data = yaml.safe_load(f) or {}
-    try:
-        result['recheck_rate'] = float(
-            data.get('recheck_rate', DEFAULT_RECHECK_RATE))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid recheck_rate in {path}: '
-              f'{data.get("recheck_rate")!r}, using {DEFAULT_RECHECK_RATE}',
-              file=sys.stderr)
-    try:
-        result['rate_limit_cache_ttl_hours'] = float(
-            data.get('rate_limit_cache_ttl_hours',
-                     DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid rate_limit_cache_ttl_hours in {path}: '
-              f'{data.get("rate_limit_cache_ttl_hours")!r}, '
-              f'using {DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS}',
-              file=sys.stderr)
-    try:
-        result['rate_limit_recheck_ttl_hours'] = float(
-            data.get('rate_limit_recheck_ttl_hours',
-                     DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS))
-    except (TypeError, ValueError):
-        print(f'Warning: invalid rate_limit_recheck_ttl_hours in {path}: '
-              f'{data.get("rate_limit_recheck_ttl_hours")!r}, '
-              f'using {DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS}',
-              file=sys.stderr)
-    for key, default in (('cache_ttl_range', DEFAULT_CACHE_TTL_RANGE),
-                         ('bot_cache_ttl_range', DEFAULT_BOT_CACHE_TTL_RANGE)):
-        result[key] = _parse_ttl_range(data.get(key), key, default)
-    for section in ('ignore', 'recheck', 'silent', 'insecure_ssl'):
-        patterns = data.get(section, []) or []
-        for line in patterns:
-            try:
-                result[section].append(re.compile(line))
-            except re.error as e:
-                print(f'Warning: invalid regex in {path} [{section}]: '
-                      f'{line!r}: {e}', file=sys.stderr)
+    result = CheckerConfig()
+    data = {}
+    if path and os.path.isfile(path):
+        with open(path, encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+
+    ctx = ParserVars(result=result, data=data, path=path)
+    _parse_float(ctx, 'recheck_rate', DEFAULT_RECHECK_RATE)
+    _parse_float(ctx, 'rate_limit_cache_ttl_hours',
+                 DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS)
+    _parse_float(ctx, 'rate_limit_recheck_ttl_hours',
+                 DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS)
+    _parse_ttl_range(ctx, 'cache_ttl_range', DEFAULT_CACHE_TTL_RANGE)
+    _parse_ttl_range(ctx, 'bot_cache_ttl_range',
+                     DEFAULT_BOT_CACHE_TTL_RANGE)
+    _parse_patterns(ctx, 'ignore')
+    _parse_patterns(ctx, 'recheck')
+    _parse_patterns(ctx, 'silent')
+    _parse_patterns(ctx, 'insecure_ssl')
     return result
+
+
+def update_config(args, config):
+    """Apply command-line overrides to the loaded config."""
+    if args.recheck_rate is not None:
+        config.recheck_rate = args.recheck_rate
+    return config
 
 
 def _externlinks_from_patterns(patterns):
@@ -276,7 +320,18 @@ def _externlinks_from_patterns(patterns):
 
 def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
                     ca_bundle=None):
-    """Run LinkChecker via its Python API, return list of url_data objects.
+    """Run LinkChecker via its Python API.
+
+    Args:
+        public_dir (str): Built site directory.
+        ignore_entries (list[dict]): externlinks dicts to skip.
+        entry_url (str, optional): Crawl start (server URL or file path).
+        base_url (str, optional): When given, switches to server mode.
+        ca_bundle (str, optional): PEM file for TLS verification.
+
+    Returns:
+        CheckRun: .rows are the url_data objects, .times the parallel
+        fetch-timestamp list.
 
     Uses a custom CollectorLogger that collects url_data objects directly,
     eliminating the need for CSV files and text output parsing.
@@ -307,7 +362,8 @@ def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
     aggregate_url(aggregate, entry_url or (public_dir + '/'))
     check_urls(aggregate)
 
-    return config['logger'].rows, config['logger'].times
+    return CheckRun(rows=config['logger'].rows,
+                     times=config['logger'].times)
 
 
 def _is_error(ud):
@@ -333,7 +389,17 @@ def _is_ignored(ud):
 
 
 def count_status(rows, cached_urls=None, cache=None, recovered=None):
-    """Count total, errors, redirects, filtered, ignored, warnings, cached.
+    """Count result categories over the LinkChecker rows.
+
+    Args:
+        rows (list[UrlData]): url_data objects from run_linkchecker.
+        cached_urls (set[str], optional): URLs skipped via the cache.
+        cache (dict, optional): Full cache dict (for cached-redirect detection).
+        recovered (set[str], optional): Error URLs cleared by the primp recheck.
+
+    Returns:
+        dict: stats with keys total, ok, redirects, filtered, ignored,
+        warnings, errors, cached, cached_redirects.
 
     Cached URLs appear as 'filtered' in the results (they were added to the
     ignore list). The cached_urls set lets us separate them from links
@@ -362,7 +428,8 @@ def count_status(rows, cached_urls=None, cache=None, recovered=None):
                 cached += 1
                 if cache:
                     key = r.base_url if r.base_url in cache else r.url
-                    if key in cache and 'final_url' in cache[key]:
+                    if key in cache and isinstance(cache[key], CacheEntry) \
+                            and cache[key].final_url is not None:
                         cached_redirects += 1
             else:
                 filtered += 1
@@ -378,10 +445,14 @@ def count_status(rows, cached_urls=None, cache=None, recovered=None):
 
 
 def extract_errors(rows, recovered=None):
-    """Extract error URLs from url_data objects.
+    """Extract error URLs from url_data objects as formatted strings.
 
-    URLs in the `recovered` set (error URLs cleared by the primp
-    recheck, see print_summary) are excluded.
+    Args:
+        rows (list[UrlData]): url_data objects.
+        recovered (set[str], optional): Error URLs cleared by the primp recheck (excluded).
+
+    Returns:
+        list[str]: 'URL: ...' strings with the result.
     """
     recovered = recovered or set()
     errors = []
@@ -398,7 +469,11 @@ def extract_errors(rows, recovered=None):
 
 
 def extract_warnings(rows):
-    """Extract warning URLs from url_data objects (excluding redirects)."""
+    """Extract warning URLs from url_data objects (excluding redirects).
+
+    Returns:
+        list[str]: 'URL: ...' strings with the warning messages.
+    """
     warnings = []
     for r in rows:
         if _is_warning(r):
@@ -428,9 +503,9 @@ def renormalize_cache(cache):
     normalization fix.
     """
     for url, entry in cache.items():
-        final = entry.get('final_url')
-        if final and normalize_url(url) == normalize_url(final):
-            del entry['final_url']
+        if isinstance(entry, CacheEntry) and entry.final_url \
+                and normalize_url(url) == normalize_url(entry.final_url):
+            entry.final_url = None
     return cache
 
 
@@ -453,7 +528,11 @@ def extract_redirects(rows):
 
 
 def extract_ignored_urls(rows, silent_patterns, cached_urls=None):
-    """Return ignored/filtered URLs, filtered by silent-ignore patterns.
+    """Return ignored/filtered URLs, minus silent-ignore patterns and
+    cached URLs.
+
+    Returns:
+        list[str]: sorted URL strings.
 
     Cached URLs (skipped via the cache) are excluded — they are not
     manually ignored and don't need checking.
@@ -482,7 +561,12 @@ def is_external_url(url):
 
 
 def load_cache(path):
-    """Load the external-link cache. Returns a dict (URL -> entry) or empty dict."""
+    """Load the external-link cache from a JSON file.
+
+    Returns:
+        dict[str, CacheEntry | SitemapSetEntry]: the cache, or an empty
+        dict when missing or unreadable.
+    """
     if not path or not os.path.isfile(path):
         return {}
     try:
@@ -490,7 +574,11 @@ def load_cache(path):
             data = json.load(f)
         if not isinstance(data, dict):
             return {}
-        return data
+        return {
+            k: (SitemapSetEntry(**v)
+                if k.startswith(SITEMAP_CACHE_PREFIX) else CacheEntry(**v))
+            for k, v in data.items()
+        }
     except (json.JSONDecodeError, OSError) as e:
         print(f'Warning: could not read cache {path}: {e}', file=sys.stderr)
         return {}
@@ -500,7 +588,8 @@ def save_cache(path, cache):
     """Write the cache to disk as JSON."""
     try:
         with open(path, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, indent=2, sort_keys=True)
+            json.dump({k: asdict(v) for k, v in cache.items()}, f,
+                      indent=2, sort_keys=True)
     except OSError as e:
         print(f'Warning: could not write cache {path}: {e}', file=sys.stderr)
 
@@ -518,11 +607,10 @@ def get_fresh_cached_urls(cache, ttl_hours):
     fresh = set()
     for url, entry in cache.items():
         try:
-            cached_at = datetime.fromisoformat(entry['cached_at'])
-        except (KeyError, ValueError, TypeError):
+            cached_at = datetime.fromisoformat(entry.cached_at)
+        except (ValueError, TypeError):
             continue
-        entry_ttl = entry.get('ttl_hours', ttl_hours)
-        cutoff = now - timedelta(hours=entry_ttl)
+        cutoff = now - timedelta(hours=entry.ttl_hours or ttl_hours)
         if cached_at > cutoff:
             fresh.add(url)
     return fresh
@@ -551,35 +639,38 @@ def update_cache(cache, rows, now, ttl_range=DEFAULT_CACHE_TTL_RANGE,
         if ud.result in ('filtered', 'ignored'):
             continue
         if _is_rate_limited(ud):
-            cache[url] = {
-                'result': ud.result,
-                'cached_at': now.isoformat(),
-                'rate_limited': True,
-                'ttl_hours': rate_limit_ttl_hours,
-            }
+            cache[url] = CacheEntry(
+                result=ud.result,
+                cached_at=now.isoformat(),
+                ttl_hours=rate_limit_ttl_hours,
+                rate_limited=True,
+            )
         elif _is_error(ud) or _is_warning(ud):
             cache.pop(url, None)
         else:
-            entry = {
-                'result': ud.result,
-                'cached_at': now.isoformat(),
-                'ttl_hours': random.uniform(*ttl_range),
-            }
             real = ud.url
-            if real and real != url and normalize_url(url) != normalize_url(real):
-                entry['final_url'] = real
-            cache[url] = entry
+            cache[url] = CacheEntry(
+                result=ud.result,
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*ttl_range),
+                final_url=(real if real and real != url
+                           and normalize_url(url) != normalize_url(real)
+                           else None),
+            )
     return cache
 
 
 def prune_cache(cache, max_age_days=CACHE_MAX_AGE_DAYS):
-    """Remove entries older than max_age_days to prevent unbounded growth."""
+    """Remove entries older than max_age_days.
+
+    Returns:
+        dict: the pruned cache."""
     cutoff = datetime.now() - timedelta(days=max_age_days)
     pruned = {}
     for url, entry in cache.items():
         try:
-            cached_at = datetime.fromisoformat(entry['cached_at'])
-        except (KeyError, ValueError, TypeError):
+            cached_at = datetime.fromisoformat(entry.cached_at)
+        except (ValueError, TypeError):
             continue
         if cached_at > cutoff:
             pruned[url] = entry
@@ -587,7 +678,10 @@ def prune_cache(cache, max_age_days=CACHE_MAX_AGE_DAYS):
 
 
 def build_cache_entries(urls):
-    """Build externlinks entries for cached URLs (exact match)."""
+    """Build externlinks dicts matching each URL exactly.
+
+    Returns:
+        list[dict]: externlinks dicts."""
     return [
         {'pattern': re.compile(f'^{re.escape(url)}$'), 'negate': False, 'strict': 1}
         for url in sorted(urls)
@@ -664,47 +758,188 @@ def _server_retry_delay(headers, default=2.0, cap=30.0):
     return min(delay * 1.5, cap)
 
 
+@dataclass(frozen=True)
+class RecheckResult:
+    """Outcome of one primp recheck. sitemap is None until
+    verify_blocked_with_sitemaps fills it in for bot-blocked links.
+
+    Dataclasses are used instead of NamedTuples for these records (see
+    link-checker-setup.md): attribute access reads better at the many
+    consumption sites than positional unpacking.
+    """
+    url: str
+    status: Optional[int]
+    ok: bool
+    block: Optional[str]
+    sitemap: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class RecheckLogEntry:
+    """One timestamped recheck log line: a per-attempt entry has
+    attempt set and ok/block None; the final verdict entry has them
+    filled in and attempt None."""
+    ts: str
+    url: str
+    status: Optional[int]
+    ok: Optional[bool]
+    block: Optional[str]
+    headers: Optional[dict] = None
+    attempt: Optional[int] = None
+
+
+class LazyClient:
+    """Lazily create a primp.Client with the given impersonation
+    settings on first use, then reuse it."""
+    def __init__(self, **client_kwargs):
+        self._client_kwargs = client_kwargs
+        self._client = None
+
+    def get(self):
+        """Return the underlying primp.Client, building it on first call.
+
+        Returns:
+            primp.Client: the built client."""
+        if self._client is None:
+            self._client = primp.Client(**self._client_kwargs)
+        return self._client
+
+    def fetch(self, url, timeout=30):
+        """GET url through the lazily built client.
+
+        Args:
+            url (str): URL to fetch.
+            timeout (float): Timeout in seconds.
+
+        Returns:
+            The primp response object."""
+        return self.get().get(url, timeout=timeout)
+
+
+def _fetch_with_retry(url, primary_client, retry_client, log):
+    """GET url with the primary client, falling back to the Safari retry
+    client when the primary raises (some sites, e.g. edn.com, reset
+    connections for the Chrome fingerprint), and retry 503s up to 3 times
+    with the server-provided delay (Retry-After or Wayback's refresh
+    header; snapshots still being fetched answer 503 and succeed shortly
+    after). Logs every attempt. Returns the final response, or None when
+    all attempts failed.
+    """
+    response = None
+    for attempt in range(3):
+        # Both clients are LazyClient: .get() builds the underlying
+        # primp client on first use, so the Safari fallback client is
+        # only created when the primary actually fails.
+        for client in (primary_client, retry_client):
+            try:
+                response = client.fetch(url, timeout=30)
+                break
+            except (OSError, ValueError):
+                response = None
+            except Exception as e:
+                _report_unexpected(e, f'while rechecking {url}')
+                response = None
+        # Log every attempt, not just the final one.
+        if response is None:
+            log.append(RecheckLogEntry(
+                ts=datetime.now().isoformat(),
+                url=url,
+                status=None,
+                ok=False,
+                block=None,
+                headers=None,
+                attempt=attempt + 1
+            ))
+            break
+        log.append(RecheckLogEntry(
+            ts=datetime.now().isoformat(),
+            url=url,
+            status=response.status_code,
+            ok=None,
+            block=None,
+            headers=dict(response.headers),
+            attempt=attempt + 1
+        ))
+        if response.status_code != 503 or attempt == 2:
+            break
+        time.sleep(_server_retry_delay(response.headers))
+    return response
+
+
+def _recheck_one(url, primary_client, retry_client, log):
+    """Recheck a single URL. Returns a RecheckResult dataclass
+    (sitemap is None here; it is filled in by
+    verify_blocked_with_sitemaps) and appends the final verdict to log.
+    """
+    response = _fetch_with_retry(url, primary_client, retry_client, log)
+    if response is None:
+        result = RecheckResult(url=url, status=None, ok=False, block=None)
+    else:
+        status = response.status_code
+        block = _is_bot_block(status, dict(response.headers), response.text)
+        result = RecheckResult(
+            url=url,
+            status=status,
+            ok=200 <= status < 400,
+            block=block
+        )
+    log.append(RecheckLogEntry(
+        ts=datetime.now().isoformat(),
+        url=result.url,
+        status=result.status,
+        ok=result.ok,
+        block=result.block,
+        headers=(dict(response.headers) if response else None)
+    ))
+    return result
+
+
+@dataclass
+class RecheckStats:
+    """Tallies over one recheck pass."""
+    ok: int = 0
+    fail: int = 0
+    cloudflare: int = 0
+    akamai: int = 0
+
+
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
-    Requests are paced at `rate` per second to avoid tripping bot
-    protection. Requests that fail with the Chrome fingerprint are
-    retried once with a Safari fingerprint (some sites, e.g. edn.com,
-    reset connections for Chrome but answer Safari). Returns (lines,
-    results) where lines is a list of strings
-    for the summary, and results is a list of (url, status_code, ok,
-    block, sitemap) tuples. ok is True for 2xx/3xx status codes. block is
-    the kind of bot-protection block detected ('cloudflare' or 'akamai'),
-    or None. sitemap is None here; it is filled in by
-    verify_blocked_with_sitemaps for blocked links.
-    """
-    lines = []
+    Args:
+        urls (list[str]): URLs to recheck.
+        rate (float): Requests per second (0 for no limit), paced to
+            avoid tripping bot protection.
+        insecure_ssl (list[re.Pattern]): Regex patterns rechecked with
+            TLS verification off.
 
-    try:
-        import primp
-    except ImportError:
-        lines.append('### Rechecked links (primp)')
-        lines.append('')
-        lines.append('primp not available — skipped.')
-        lines.append('')
-        return lines, [], []
+    Returns:
+        tuple[list[RecheckResult], list[RecheckLogEntry], RecheckStats]:
+        results, log, tallies. Requests that fail with the Chrome
+        fingerprint are retried once with a Safari fingerprint (some
+        sites, e.g. edn.com, reset connections for Chrome but answer
+        Safari). sitemap is None on results; verify_blocked_with_sitemaps
+        fills it in for blocked links.
+    """
+    if primp is None:
+        return [], [], RecheckStats()
 
     results = []
     log = []
-    ok_count = 0
-    fail_count = 0
-    cloudflare_count = 0
-    akamai_count = 0
+    stats = RecheckStats()
 
-    client = primp.Client(impersonate="chrome", follow_redirects=True)
+    client = LazyClient(impersonate="chrome", follow_redirects=True)
     # URLs matching the insecure_ssl patterns have a broken TLS chain
     # (e.g. expired certificate) but are otherwise alive; recheck them
     # with certificate verification disabled.
-    insecure_client = None
+    insecure_client = LazyClient(impersonate="chrome",
+                                  follow_redirects=True, verify=False)
     # Some sites reset connections for the Chrome fingerprint (e.g.
     # edn.com); requests that fail are retried once with a Safari
-    # fingerprint before giving up.
-    retry_client = None
+    # fingerprint before giving up. The client is created lazily and
+    # reused across URLs.
+    retry_client = LazyClient(impersonate="safari", follow_redirects=True)
+
     delay = 1.0 / rate if rate > 0 else 0.0
 
     for i, url in enumerate(sorted(urls)):
@@ -712,94 +947,81 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             time.sleep(delay)
         use_client = client
         if any(p.search(url) for p in insecure_ssl):
-            if insecure_client is None:
-                insecure_client = primp.Client(impersonate="chrome",
-                                               follow_redirects=True,
-                                               verify=False)
             use_client = insecure_client
         try:
-            response = None
-            # Retry 503s with the server-provided delay (Retry-After or
-            # Wayback's refresh header); snapshots still being fetched
-            # answer 503 and succeed shortly after.
-            for attempt in range(3):
-                try:
-                    try:
-                        response = use_client.get(url, timeout=30)
-                    except Exception:
-                        if retry_client is None:
-                            retry_client = primp.Client(impersonate="safari",
-                                                        follow_redirects=True)
-                        response = retry_client.get(url, timeout=30)
-                except Exception:
-                    response = None
-                # Log every attempt, not just the final one.
-                if response is None:
-                    log.append((datetime.now().isoformat(), url, None,
-                                False, None, None, attempt + 1))
-                    break
-                log.append((datetime.now().isoformat(), url,
-                            response.status_code, None, None,
-                            dict(response.headers), attempt + 1))
-                if response.status_code != 503 or attempt == 2:
-                    break
-                time.sleep(_server_retry_delay(response.headers))
-            status = response.status_code
-            headers = dict(response.headers)
-            block = _is_bot_block(status, headers, response.text)
-            ok = 200 <= status < 400
-            results.append((url, status, ok, block, None))
-            log.append((datetime.now().isoformat(), url, status, ok, block,
-                        dict(response.headers)))
-            if block == 'cloudflare':
-                cloudflare_count += 1
-            elif block == 'akamai':
-                akamai_count += 1
-            elif ok:
-                ok_count += 1
-            else:
-                fail_count += 1
-        except Exception:
-            results.append((url, None, False, None, None))
-            log.append((datetime.now().isoformat(), url, None, False, None,
-                        None))
-            fail_count += 1
+            result = _recheck_one(url, use_client, retry_client, log)
+        except Exception as e:
+            _report_unexpected(e, f'while rechecking {url}')
+            result = RecheckResult(url=url, status=None, ok=False, block=None)
+            log.append(RecheckLogEntry(
+                ts=datetime.now().isoformat(),
+                url=url,
+                status=None,
+                ok=False,
+                block=None,
+                headers=None
+            ))
+        results.append(result)
+        if result.block == 'cloudflare':
+            stats.cloudflare += 1
+        elif result.block == 'akamai':
+            stats.akamai += 1
+        elif result.ok:
+            stats.ok += 1
+        else:
+            stats.fail += 1
+
+    return results, log, stats
+
+
+def format_recheck_lines(results, stats, primp_available=True):
+    """Build the summary lines for a recheck pass.
+
+    Returns:
+        list[str]: markdown table plus one bullet per URL.
+    """
+    lines = []
+    if not primp_available:
+        lines.append('### Rechecked links (primp)')
+        lines.append('')
+        lines.append('primp not available â skipped.')
+        lines.append('')
+        return lines
 
     lines.append('### Rechecked links (primp, browser impersonation)')
     lines.append('')
     lines.append('| Status | Count |')
     lines.append('|--------|-------|')
-    lines.append(f'| ✅ OK   | {ok_count:>5} |')
-    lines.append(f'| ❌ Fail | {fail_count:>5} |')
-    if cloudflare_count:
-        lines.append(f'| 🛡️ Cloudflare | {cloudflare_count:>5} |')
-    if akamai_count:
-        lines.append(f'| 🛡️ Akamai | {akamai_count:>5} |')
+    lines.append(f'| ✅ OK   | {stats.ok:>5} |')
+    lines.append(f'| ❌ Fail | {stats.fail:>5} |')
+    if stats.cloudflare:
+        lines.append(f'| 🛡️ Cloudflare | {stats.cloudflare:>5} |')
+    if stats.akamai:
+        lines.append(f'| 🛡️ Akamai | {stats.akamai:>5} |')
     lines.append('')
 
-    for url, status, ok, block, _ in results:
-        if block:
-            lines.append(f'- 🛡️ {status} {url}')
-        elif ok:
-            lines.append(f'- ✅ {status} {url}')
-        elif status in (429, 503):
-            lines.append(f'- ⏳ {status} {url} (cached as rate-limited)')
-        elif status is not None:
-            lines.append(f'- ❌ {status} {url}')
+    for r in results:
+        if r.block:
+            lines.append(f'- 🛡️ {r.status} {r.url}')
+        elif r.ok:
+            lines.append(f'- ✅ {r.status} {r.url}')
+        elif r.status in (429, 503):
+            lines.append(f'- ⏳ {r.status} {r.url} (cached as rate-limited)')
+        elif r.status is not None:
+            lines.append(f'- ❌ {r.status} {r.url}')
         else:
-            lines.append(f'- ❌ (exception) {url}')
+            lines.append(f'- ❌ (exception) {r.url}')
 
     lines.append('')
-    return lines, results, log
+    return lines
 
 
 class _SitemapFetcher:
     """Fetch sitemap documents via primp, paced like the recheck."""
 
     def __init__(self, rate):
-        import primp
         self.client = primp.Client(impersonate="chrome",
-                                   follow_redirects=True)
+                                  follow_redirects=True)
         self.delay = 1.0 / rate if rate > 0 else 0.0
         self.count = 0
         self.memo = {}
@@ -807,9 +1029,8 @@ class _SitemapFetcher:
     def get(self, url):
         """Paced GET with in-run memoization.
 
-        Returns the decoded text (gunzipped when needed), or None on any
-        failure.
-        """
+        Returns:
+            str or None: the decoded text (gunzipped when needed), or None on failure."""
         if url in self.memo:
             return self.memo[url]
         if self.count and self.delay:
@@ -822,7 +1043,10 @@ class _SitemapFetcher:
             if body[:2] == b'\x1f\x8b':
                 body = gzip.decompress(body)
             text = body.decode('utf-8', 'replace')
-        except Exception:
+        except (OSError, ValueError):
+            text = None
+        except Exception as e:
+            _report_unexpected(e, f'while fetching sitemap {url}')
             text = None
         self.memo[url] = text
         return text
@@ -840,7 +1064,11 @@ def _normalize_sitemap_url(url):
 
 
 def _parse_sitemap_locs(xml_text):
-    """Parse a sitemap XML document. Returns (loc values, is_index)."""
+    """Parse a sitemap XML document.
+
+    Returns:
+        tuple[list[str], bool]: (loc values, is_index); is_index is True
+        for a <sitemapindex> document."""
     is_index = '<sitemapindex' in xml_text
     locs = re.findall(r'<loc>([^<]+)</loc>', xml_text)
     return locs, is_index
@@ -850,8 +1078,13 @@ def _resolve_sitemap_set(fetcher, host):
     """Resolve a host's sitemap set: robots.txt -> declared sitemaps ->
     child sitemaps (when the declared sitemap is an index).
 
-    Returns the list of sitemap URLs to fetch, or None when the host
-    declares no reachable sitemap.
+    Args:
+        fetcher (_SitemapFetcher): Fetcher to use.
+        host (str): Hostname to resolve.
+
+    Returns:
+        list[str] or None: sitemap URLs to fetch, or None when the host
+        declares no reachable sitemap.
     """
     robots = fetcher.get(f'https://{host}/robots.txt')
     if robots is None:
@@ -905,6 +1138,16 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
                                  rate=DEFAULT_RECHECK_RATE):
     """Verify bot-blocked links against their host's current sitemap.
 
+    Args:
+        recheck_results (list[RecheckResult]): Recheck results.
+        cache (dict): Cache dict, mutated with per-host SitemapSetEntry values.
+        config (CheckerConfig): TTL bands.
+        rate (float): Sitemap fetch rate in requests per second.
+
+    Returns:
+        list[RecheckResult]: new results with the sitemap field filled in
+        for blocked links.
+
     For each host with bot-blocked URLs, the sitemap set is resolved
     (robots.txt -> sitemap index -> child sitemaps) and cached per host
     under a reserved key with the success TTL, so the robots.txt and
@@ -912,23 +1155,20 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
     fetched within a size budget and each blocked URL is checked for
     membership: a hit means the site itself lists the link right now.
 
-    Takes recheck results as (url, status, ok, block, sitemap) tuples
-    and returns new tuples where sitemap is True (listed in the host's
+    Takes recheck results as RecheckResult dataclasses
+    and returns new ones where sitemap is True (listed in the host's
     current sitemap), False (checked, not listed), or None (no sitemap
     check) for blocked links.
     """
     blocked_by_host = {}
-    for url, status, ok, block, _ in recheck_results:
-        if block:
-            host = urlparse(url).hostname
+    for r in recheck_results:
+        if r.block:
+            host = urlparse(r.url).hostname
             if host:
-                blocked_by_host.setdefault(host, []).append(url)
-    if not blocked_by_host:
+                blocked_by_host.setdefault(host, []).append(r.url)
+    if not blocked_by_host or primp is None:
         return list(recheck_results)
-    try:
-        fetcher = _SitemapFetcher(rate)
-    except ImportError:
-        return list(recheck_results)
+    fetcher = _SitemapFetcher(rate)
 
     now = datetime.now()
     verified = set()
@@ -939,20 +1179,20 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
         entry = cache.get(_sitemap_cache_key(host))
         if entry:
             try:
-                cached_at = datetime.fromisoformat(entry['cached_at'])
-                ttl = entry.get('ttl_hours', config['cache_ttl_range'][0])
+                cached_at = datetime.fromisoformat(entry.cached_at)
+                ttl = entry.ttl_hours or config.cache_ttl_range[0]
                 if cached_at > now - timedelta(hours=ttl):
-                    sitemaps = entry.get('children')
-            except (KeyError, ValueError, TypeError):
+                    sitemaps = entry.children
+            except (ValueError, TypeError, AttributeError):
                 sitemaps = None
         if sitemaps is None:
             sitemaps = _resolve_sitemap_set(fetcher, host)
             if sitemaps:
-                cache[_sitemap_cache_key(host)] = {
-                    'children': sitemaps,
-                    'cached_at': now.isoformat(),
-                    'ttl_hours': random.uniform(*config['cache_ttl_range']),
-                }
+                cache[_sitemap_cache_key(host)] = SitemapSetEntry(
+                    children=sitemaps,
+                    cached_at=now.isoformat(),
+                    ttl_hours=random.uniform(*config.cache_ttl_range),
+                )
         if not sitemaps:
             continue
         listed = _collect_listed_urls(fetcher, sitemaps, urls)
@@ -962,14 +1202,20 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
                 verified.add(u)
 
     results = []
-    for url, status, ok, block, _ in recheck_results:
-        if block and url in verified:
+    for r in recheck_results:
+        if r.block and r.url in verified:
             sitemap = True
-        elif block and url in checked:
+        elif r.block and r.url in checked:
             sitemap = False
         else:
             sitemap = None
-        results.append((url, status, ok, block, sitemap))
+        results.append(RecheckResult(
+            url=r.url,
+            status=r.status,
+            ok=r.ok,
+            block=r.block,
+            sitemap=sitemap
+        ))
     return results
 
 
@@ -977,7 +1223,15 @@ FAILURE_LOG_FILE = 'linkchecker-failures.log'
 
 
 def write_failure_report(rows, path, timeout=20):
-    """Write a diagnostics report for failing URLs.
+    """Write a diagnostics report for failing URLs to path.
+
+    Args:
+        rows (list[UrlData]): url_data objects.
+        path (str): Report file path.
+        timeout (float): Per-URL diagnostic GET timeout in seconds.
+
+    Returns:
+        int: number of failing URLs written.
 
     For each error, records the LinkChecker result and warnings plus a
     fresh diagnostic GET (status line, response headers, body snippet)
@@ -1022,7 +1276,16 @@ CHECK_LOG_FILE = 'linkchecker-report.log'
 
 
 def write_check_report(rows, path, times=None, recheck_log=None):
-    """Write a full check report: every URL with its fetch timestamp.
+    """Write a full check report to path: every URL with its fetch timestamp.
+
+    Args:
+        rows (list[UrlData]): url_data objects.
+        path (str): Report file path.
+        times (list[float], optional): Parallel timestamp list from run_linkchecker.
+        recheck_log (list[RecheckLogEntry], optional): Recheck log from recheck_urls.
+
+    Returns:
+        int: number of rows written.
 
     Includes successful, redirected, filtered and failed URLs, plus the
     primp rechecks with their own timestamps. Uploaded as a CI artifact.
@@ -1041,89 +1304,101 @@ def write_check_report(rows, path, times=None, recheck_log=None):
         if recheck_log:
             f.write('\n## Primps rechecks\n\n')
             for entry in recheck_log:
-                ts, url, status, ok, block = entry[:5]
-                headers = entry[5] if len(entry) > 5 else None
-                attempt = entry[6] if len(entry) > 6 else None
-                verdict = ('ok' if ok else ('blocked:' + block if block
-                                            else 'error'))
-                suffix = f' [attempt {attempt}]' if attempt else ''
-                f.write(f'{ts}  {url}  ->  {status} ({verdict}){suffix}\n')
-                for k, v in (headers or {}).items():
+                verdict = ('ok' if entry.ok else
+                           ('blocked:' + entry.block if entry.block
+                            else 'error'))
+                suffix = (f' [attempt {entry.attempt}]' if entry.attempt
+                          else '')
+                f.write(f'{entry.ts}  {entry.url}  ->  {entry.status} '
+                        f'({verdict}){suffix}\n')
+                for k, v in (entry.headers or {}).items():
                     f.write(f'    {k}: {v}\n')
     return len(rows)
 
 
-def print_summary(rows, silent_patterns, out=print, cached_urls=None,
-                  public_ip=None, recheck_results=None, cache=None):
-    """Print formatted summary to stdout. Returns the stats dict."""
+@dataclass
+class SummaryData:
+    """Everything computed from a run before rendering the summary."""
+    stats: dict
+    recovered: set
+    recheck_results: list
+    recheck_ok: int = 0
+    recheck_fail: int = 0
+    recheck_rate_limited: int = 0
+    recheck_cloudflare: int = 0
+    recheck_akamai: int = 0
+    recheck_sitemap: int = 0
+    cached_cloudflare: list = field(default_factory=list)
+    cached_akamai: list = field(default_factory=list)
+    cached_sitemap: list = field(default_factory=list)
+    cached_rate_limited: list = field(default_factory=list)
+    recheck_urls_set: set = field(default_factory=set)
+
+
+def compute_summary(rows, cached_urls, recheck_results, cache):
+    """Compute the stats, recheck counts and cached groups.
+
+    Returns:
+        SummaryData: everything print_summary renders.
+    """
     # Error URLs cleared by the primp recheck: either the target
     # responds to a browser-like client (link works, not an error), or
     # it is a bot-protection block, which is cached and reported
     # separately.
     recovered = set()
     if recheck_results:
-        for url, status, ok, block, _ in recheck_results:
-            if ok or block:
-                recovered.add(url)
+        for r in recheck_results:
+            if r.ok or r.block:
+                recovered.add(r.url)
     stats = count_status(rows, cached_urls=cached_urls, cache=cache,
                          recovered=recovered)
 
-    # Compute recheck stats
-    recheck_ok = 0
-    recheck_fail = 0
-    recheck_rate_limited = 0
-    recheck_cloudflare = 0
-    recheck_akamai = 0
-    recheck_sitemap = 0
+    data = SummaryData(stats=stats, recovered=recovered,
+                       recheck_results=recheck_results or [])
     if recheck_results:
-        for url, status, ok, block, sitemap in recheck_results:
-            if block:
-                if sitemap:
-                    recheck_sitemap += 1
-                elif block == 'cloudflare':
-                    recheck_cloudflare += 1
+        for r in recheck_results:
+            if r.block:
+                if r.sitemap:
+                    data.recheck_sitemap += 1
+                elif r.block == 'cloudflare':
+                    data.recheck_cloudflare += 1
                 else:
-                    recheck_akamai += 1
-            elif ok:
-                recheck_ok += 1
-            elif status in (429, 503):
+                    data.recheck_akamai += 1
+            elif r.ok:
+                data.recheck_ok += 1
+            elif r.status in (429, 503):
                 # Transient rate-limit (cached as rate-limited): a
                 # warning, not an error.
-                recheck_rate_limited += 1
+                data.recheck_rate_limited += 1
             else:
-                recheck_fail += 1
+                data.recheck_fail += 1
+            data.recheck_urls_set.add(r.url)
 
     # Cached bot-blocked URLs (from cache, not rechecked this run)
-    cached_cloudflare = []
-    cached_akamai = []
-    cached_sitemap = []
-    cached_rate_limited = []
     if cache and cached_urls:
         for url, entry in cache.items():
             if url not in cached_urls:
                 continue
-            if entry.get('sitemap_verified'):
-                cached_sitemap.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('cloudflare'):
-                cached_cloudflare.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('akamai'):
-                cached_akamai.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('rate_limited'):
-                cached_rate_limited.append(url)
-    cached_cloudflare.sort()
-    cached_akamai.sort()
-    cached_sitemap.sort()
-    cached_rate_limited.sort()
+            if not isinstance(entry, CacheEntry):
+                continue
+            if entry.sitemap_verified:
+                data.cached_sitemap.append((url, int(entry.result)))
+            elif entry.cloudflare:
+                data.cached_cloudflare.append((url, int(entry.result)))
+            elif entry.akamai:
+                data.cached_akamai.append((url, int(entry.result)))
+            elif entry.rate_limited:
+                data.cached_rate_limited.append(url)
+    data.cached_cloudflare.sort()
+    data.cached_akamai.sort()
+    data.cached_sitemap.sort()
+    data.cached_rate_limited.sort()
+    return data
 
-    # Build set of rechecked URLs to exclude from filtered list
-    recheck_urls_set = set()
-    if recheck_results:
-        for url, status, ok, block, _ in recheck_results:
-            recheck_urls_set.add(url)
 
+def _print_table(out, data, public_ip):
+    """Print the runner IP line and the status table."""
+    stats = data.stats
     if public_ip:
         out(f'**Runner IP:** {public_ip}')
         out()
@@ -1132,47 +1407,50 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     out()
     out( '| Status                       | Count |')
     out( '|------------------------------|-------|')
-    out(f'| 🔍 Total                     | {stats['total']:>5} |')
-    out(f'| ✅ Successful                | {stats['ok']:>5} |')
-    out(f'| 🔀 Redirected                | {stats['redirects']:>5} |')
-    out(f'| 👻 Filtered (ignore list)    | {stats['filtered']:>5} |')
-    out(f'| 👻 Ignored (e.g. mailto: )    | {stats['ignored']:>5} |')
+    out(f'| 🔍 Total                     | {stats["total"]:>5} |')
+    out(f'| ✅ Successful                | {stats["ok"]:>5} |')
+    out(f'| 🔀 Redirected                | {stats["redirects"]:>5} |')
+    out(f'| 👻 Filtered (ignore list)    | {stats["filtered"]:>5} |')
+    out(f'| 👻 Ignored (e.g. mailto: )    | {stats["ignored"]:>5} |')
     if stats['cached'] > 0:
-        out(f'| 💾 Cached (skipped)          | {stats['cached']:>5} |')
+        out(f'| 💾 Cached (skipped)          | {stats["cached"]:>5} |')
         if stats['cached_redirects'] > 0:
-            out(f'|  └─ 🔀 Cached redirects       | {stats['cached_redirects']:>5} |')
-    out(f'| ⚠️ Warnings                   | {stats['warnings']:>5} |')
-    out(f'| ❌ Errors                     | {stats['errors']:>5} |')
-    if recheck_results:
-        out(f'| 🔄 Rechecked (primp)         | {recheck_ok:>5} |')
-        out(f'| ❌ Recheck errors             | {recheck_fail:>5} |')
-        if recheck_rate_limited:
-            out(f'| ⏳ Recheck rate-limited (cached) | {recheck_rate_limited:>5} |')
-        if recheck_cloudflare:
-            out(f'| 🛡️ Cloudflare blocked        | {recheck_cloudflare:>5} |')
-        if recheck_akamai:
-            out(f'| 🛡️ Akamai blocked             | {recheck_akamai:>5} |')
-        if recheck_sitemap:
-            out(f'| 📄 Sitemap-verified           | {recheck_sitemap:>5} |')
-    if cached_cloudflare:
-        out(f'| 🛡️ Cloudflare (cached)       | {len(cached_cloudflare):>5} |')
-    if cached_akamai:
-        out(f'| 🛡️ Akamai (cached)           | {len(cached_akamai):>5} |')
-    if cached_sitemap:
-        out(f'| 📄 Sitemap-verified (cached)  | {len(cached_sitemap):>5} |')
-    if cached_rate_limited:
-        out(f'| ⏳ Rate-limited (cached)      | {len(cached_rate_limited):>5} |')
+            out(f'|  └🔀 Cached redirects       | {stats["cached_redirects"]:>5} |')
+    out(f'| ⚠️ Warnings                   | {stats["warnings"]:>5} |')
+    out(f'| ❌ Errors                     | {stats["errors"]:>5} |')
+    if data.recheck_results:
+        out(f'| 🔄 Rechecked (primp)         | {data.recheck_ok:>5} |')
+        out(f'| ❌ Recheck errors             | {data.recheck_fail:>5} |')
+        if data.recheck_rate_limited:
+            out(f'| ⏳ Recheck rate-limited (cached) | {data.recheck_rate_limited:>5} |')
+        if data.recheck_cloudflare:
+            out(f'| 🛡️ Cloudflare blocked        | {data.recheck_cloudflare:>5} |')
+        if data.recheck_akamai:
+            out(f'| 🛡️ Akamai blocked             | {data.recheck_akamai:>5} |')
+        if data.recheck_sitemap:
+            out(f'| 📄 Sitemap-verified           | {data.recheck_sitemap:>5} |')
+    if data.cached_cloudflare:
+        out(f'| 🛡️ Cloudflare (cached)       | {len(data.cached_cloudflare):>5} |')
+    if data.cached_akamai:
+        out(f'| 🛡️ Akamai (cached)           | {len(data.cached_akamai):>5} |')
+    if data.cached_sitemap:
+        out(f'| 📄 Sitemap-verified (cached)  | {len(data.cached_sitemap):>5} |')
+    if data.cached_rate_limited:
+        out(f'| ⏳ Rate-limited (cached)      | {len(data.cached_rate_limited):>5} |')
     out()
 
-    # Errors
+
+def _print_run_sections(out, rows, silent_patterns, cached_urls, cache, data):
+    """Print errors, warnings, redirects, cached redirects and the
+    filtered/ignored list."""
+    stats = data.stats
     if stats['errors'] > 0:
         out('### Errors')
         out()
-        for err in extract_errors(rows, recovered):
+        for err in extract_errors(rows, data.recovered):
             out(err)
         out()
 
-    # Warnings
     if stats['warnings'] > 0:
         out('### Warnings')
         out()
@@ -1180,7 +1458,6 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             out(warn)
         out()
 
-    # Redirects
     redirects = extract_redirects(rows)
     if redirects:
         out('### Redirects')
@@ -1193,8 +1470,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     cached_redirects = []
     if cache and cached_urls:
         for url, entry in cache.items():
-            if url in cached_urls and 'final_url' in entry:
-                cached_redirects.append((url, entry['final_url']))
+            if (url in cached_urls and isinstance(entry, CacheEntry)
+                    and entry.final_url is not None):
+                cached_redirects.append((url, entry.final_url))
     if cached_redirects:
         cached_redirects.sort()
         out('### Cached redirects (from cache)')
@@ -1208,98 +1486,133 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     out()
     for url in extract_ignored_urls(rows, silent_patterns,
                                      cached_urls=cached_urls):
-        if url not in recheck_urls_set:
+        if url not in data.recheck_urls_set:
             out(f'- {url}')
     out()
 
-    # Rechecked links detail (primp)
-    if recheck_results:
-        # Results that are not bot-protection blocks
-        non_blocked = [(url, status, ok)
-                       for url, status, ok, block, _ in recheck_results
-                       if not block]
-        if non_blocked:
-            out('### Rechecked links (primp, browser impersonation)')
-            out()
-            for url, status, ok in non_blocked:
-                if ok:
-                    out(f'- ✅ {status} {url}')
-                elif status in (429, 503):
-                    out(f'- ⏳ {status} {url} (cached as rate-limited)')
-                elif status is not None:
-                    out(f'- ❌ {status} {url}')
-                else:
-                    out(f'- ❌ (exception) {url}')
-            out()
 
-        # Cloudflare-blocked results (fresh)
-        cf_results = [(url, status)
-                      for url, status, ok, block, sitemap in recheck_results
-                      if block == 'cloudflare' and not sitemap]
-        if cf_results:
-            out('### Cloudflare-blocked sites (cached 30-45 days)')
-            out()
-            for url, status in cf_results:
-                out(f'- 🛡️ {status} {url}')
-            out()
+def _print_recheck_sections(out, data):
+    """Print the primp recheck detail sections."""
+    recheck_results = data.recheck_results
+    if not recheck_results:
+        return
+    # Results that are not bot-protection blocks
+    non_blocked = [(r.url, r.status, r.ok)
+                   for r in recheck_results
+                   if not r.block]
+    if non_blocked:
+        out('### Rechecked links (primp, browser impersonation)')
+        out()
+        for url, status, ok in non_blocked:
+            if ok:
+                out(f'- ✅ {status} {url}')
+            elif status in (429, 503):
+                out(f'- ⏳ {status} {url} (cached as rate-limited)')
+            elif status is not None:
+                out(f'- ❌ {status} {url}')
+            else:
+                out(f'- ❌ (exception) {url}')
+        out()
 
-        # Akamai-blocked results (fresh)
-        akamai_results = [(url, status)
-                          for url, status, ok, block, sitemap in recheck_results
-                          if block == 'akamai' and not sitemap]
-        if akamai_results:
-            out('### Akamai-blocked sites (cached 30-45 days)')
-            out()
-            for url, status in akamai_results:
-                out(f'- 🛡️ {status} {url}')
-            out()
+    # Cloudflare-blocked results (fresh)
+    cf_results = [(r.url, r.status)
+                  for r in recheck_results
+                  if r.block == 'cloudflare' and not r.sitemap]
+    if cf_results:
+        out('### Cloudflare-blocked sites (cached 30-45 days)')
+        out()
+        for url, status in cf_results:
+            out(f'- 🛡️ {status} {url}')
+        out()
 
-        # Sitemap-verified bot-blocked results (fresh)
-        sitemap_results = [(url, status, block)
-                           for url, status, ok, block, sitemap in recheck_results
-                           if sitemap]
-        if sitemap_results:
-            out('### Sitemap-verified bot-blocked links (cached 7-14 days)')
-            out()
-            for url, status, block in sitemap_results:
-                out(f'- 📄 {status} {url} ({block})')
-            out()
+    # Akamai-blocked results (fresh)
+    akamai_results = [(r.url, r.status)
+                      for r in recheck_results
+                      if r.block == 'akamai' and not r.sitemap]
+    if akamai_results:
+        out('### Akamai-blocked sites (cached 30-45 days)')
+        out()
+        for url, status in akamai_results:
+            out(f'- 🛡️ {status} {url}')
+        out()
 
-    # Cached bot-blocked sites (not rechecked this run)
-    if cached_cloudflare:
+    # Sitemap-verified bot-blocked results (fresh)
+    sitemap_results = [(r.url, r.status, r.block)
+                       for r in recheck_results
+                       if r.sitemap]
+    if sitemap_results:
+        out('### Sitemap-verified bot-blocked links (cached 7-14 days)')
+        out()
+        for url, status, block in sitemap_results:
+            out(f'- 📄 {status} {url} ({block})')
+        out()
+
+
+def _print_cached_sections(out, data):
+    """Print the cached bot-blocked and rate-limited sections."""
+    if data.cached_cloudflare:
         out('### Cloudflare-blocked sites (from cache, still within TTL)')
         out()
-        for url, status in cached_cloudflare:
+        for url, status in data.cached_cloudflare:
             out(f'- 🛡️ {status} {url}')
         out()
-    if cached_akamai:
+    if data.cached_akamai:
         out('### Akamai-blocked sites (from cache, still within TTL)')
         out()
-        for url, status in cached_akamai:
+        for url, status in data.cached_akamai:
             out(f'- 🛡️ {status} {url}')
         out()
-    if cached_sitemap:
+    if data.cached_sitemap:
         out('### Sitemap-verified bot-blocked links '
             '(from cache, still within TTL)')
         out()
-        for url, status in cached_sitemap:
+        for url, status in data.cached_sitemap:
             out(f'- 📄 {status} {url}')
         out()
 
     # Rate-limited sites (not requested this run, cached within TTL)
-    if cached_rate_limited:
+    if data.cached_rate_limited:
         out('### Rate-limited links (from cache, still within TTL)')
         out()
-        for url in cached_rate_limited:
+        for url in data.cached_rate_limited:
             out(f'- ⏳ 429 {url}')
         out()
 
-    out(f"That's it. {stats['total']} links checked. {stats['warnings']} warnings, {stats['errors']} errors.")
 
+def print_summary(rows, silent_patterns, out=print, cached_urls=None,
+                  public_ip=None, recheck_results=None, cache=None):
+    """Print the formatted summary. Returns the stats dict.
+
+    Args:
+        rows (list[UrlData]): url_data objects from the main run.
+        silent_patterns (list[re.Pattern]): silent-ignore patterns.
+        out: Line output callable (print, or a tee to the step summary).
+        cached_urls (set[str], optional): URLs skipped via the cache.
+        public_ip (str, optional): Runner IP shown above the table.
+        recheck_results (list[RecheckResult], optional): primp results.
+        cache (dict, optional): Full cache dict.
+
+    Returns:
+        dict: the stats from count_status.
+    """
+    data = compute_summary(rows, cached_urls, recheck_results, cache)
+    _print_table(out, data, public_ip)
+    _print_run_sections(out, rows, silent_patterns, cached_urls, cache, data)
+    _print_recheck_sections(out, data)
+    _print_cached_sections(out, data)
+    stats = data.stats
+    out(f"That's it. {stats['total']} links checked. {stats['warnings']} warnings, {stats['errors']} errors.")
     return stats
 
 
-def main():
+def parse_args(argv=None):
+    """Parse command-line arguments.
+
+    Args:
+        argv (list, optional): Argument list (defaults to sys.argv).
+
+    Returns:
+        argparse.Namespace: parsed arguments."""
     parser = argparse.ArgumentParser(description='Run LinkChecker and produce a summary.')
     parser.add_argument('--ignored', metavar='FILE', help='Write ignored URLs to this file')
     parser.add_argument('--ci', action='store_true', help='CI mode (use GITHUB_WORKSPACE)')
@@ -1319,121 +1632,185 @@ def main():
                         help='Requests per second for the primp recheck '
                              f'(overrides recheck_rate in {CONFIG_FILE}, '
                              '0 for no limit)')
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
-    # Determine paths
+
+def resolve_paths(args):
+    """Determine (base_dir, public_dir, config_path) from args/env.
+
+    Exits if the config file is missing.
+
+    Returns:
+        tuple[str, str, str]: (base_dir, public_dir, config_path)."""
     if args.ci or os.environ.get('GITHUB_WORKSPACE'):
         base_dir = os.environ['GITHUB_WORKSPACE']
-        public_dir = os.path.join(base_dir, 'public')
-        config_path = os.path.join(base_dir, CONFIG_FILE)
     else:
         base_dir = SCRIPT_DIR
-        public_dir = os.path.join(SCRIPT_DIR, 'public')
-        config_path = os.path.join(SCRIPT_DIR, CONFIG_FILE)
-
+    public_dir = os.path.join(base_dir, 'public')
+    config_path = os.path.join(base_dir, CONFIG_FILE)
     if not os.path.isfile(config_path):
         print(f'Error: {config_path} not found.', file=sys.stderr)
         sys.exit(1)
+    return base_dir, public_dir, config_path
 
-    ca_bundle = setup_ca_bundle(base_dir)
 
-    config = load_config(config_path)
+@dataclass
+class CheckerConfig:
+    """Parsed linkchecker-config.yaml (see load_config)."""
+    ignore: list = field(default_factory=list)
+    recheck: list = field(default_factory=list)
+    silent: list = field(default_factory=list)
+    insecure_ssl: list = field(default_factory=list)
+    recheck_rate: float = DEFAULT_RECHECK_RATE
+    rate_limit_cache_ttl_hours: float = DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS
+    rate_limit_recheck_ttl_hours: float = DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS
+    cache_ttl_range: tuple = DEFAULT_CACHE_TTL_RANGE
+    bot_cache_ttl_range: tuple = DEFAULT_BOT_CACHE_TTL_RANGE
 
-    # The recheck rate comes from the config file unless overridden
-    # on the command line.
-    recheck_rate = args.recheck_rate
-    if recheck_rate is None:
-        recheck_rate = config['recheck_rate']
+    def __getitem__(self, key):
+        return getattr(self, key)
 
-    # Build ignore entries (ignore + recheck patterns) for LinkChecker
-    ignore_patterns = config['ignore'] + config['recheck']
-    ignore_entries = _externlinks_from_patterns(ignore_patterns)
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
 
-    # Load cache and add cached URLs to ignore list
-    use_cache = not args.no_cache
-    if use_cache:
-        cache_path = os.path.join(base_dir, CACHE_FILE)
-        cache = load_cache(cache_path)
-        renormalize_cache(cache)
-        fresh_cached = get_fresh_cached_urls(cache, args.cache_ttl)
-        if fresh_cached:
-            print(f'Cache: {len(fresh_cached)} external links skipped '
-                  f'(TTL {args.cache_ttl}h)')
-        ignore_entries += build_cache_entries(fresh_cached)
-    else:
-        cache_path = None
-        cache = {}
-        fresh_cached = set()
 
-    # Determine whether to use server mode or file mode.
-    # Server mode is never used in CI.
+@dataclass
+class CacheEntry:
+    """One cached external-link check result. Serialized to JSON as a
+    plain dict (see load_cache/save_cache)."""
+    result: str
+    cached_at: str
+    ttl_hours: float
+    final_url: Optional[str] = None
+    rate_limited: bool = False
+    cloudflare: bool = False
+    akamai: bool = False
+    sitemap_verified: bool = False
+
+
+@dataclass
+class SitemapSetEntry:
+    """Cached sitemap set for one host, under a reserved cache key."""
+    children: list
+    cached_at: str
+    ttl_hours: float
+
+
+@dataclass
+class CheckRun:
+    """Results of one LinkChecker run: rows plus parallel fetch times."""
+    rows: list
+    times: list
+
+
+@dataclass
+class CacheState:
+    """Cache-related state threaded through main()."""
+    ignore_entries: list
+    cache: dict
+    cache_path: Optional[str]
+    fresh_cached: set
+
+
+def prepare_cache(args, base_dir, config):
+    """Build the externlinks ignore entries and load the URL cache.
+
+    Returns:
+        CacheState: (ignore_entries, cache, cache_path, fresh_cached)."""
+    ignore_entries = _externlinks_from_patterns(config.ignore + config.recheck)
+    if args.no_cache:
+        return CacheState(ignore_entries=ignore_entries, cache={},
+                          cache_path=None, fresh_cached=set())
+    cache_path = os.path.join(base_dir, CACHE_FILE)
+    cache = load_cache(cache_path)
+    renormalize_cache(cache)
+    fresh_cached = get_fresh_cached_urls(cache, args.cache_ttl)
+    if fresh_cached:
+        print(f'Cache: {len(fresh_cached)} external links skipped '
+              f'(TTL {args.cache_ttl}h)')
+    ignore_entries += build_cache_entries(fresh_cached)
+    return CacheState(ignore_entries=ignore_entries, cache=cache,
+                      cache_path=cache_path, fresh_cached=fresh_cached)
+
+
+def resolve_server(args, public_dir):
+    """Decide server vs file mode; build the site in file mode if needed.
+
+    Server mode is never used in CI. Returns the server URL or None.
+    """
     server_url = None
     if not args.ci:
-        if args.local_server:
-            server_url = probe_server(port=args.port)
-            if not server_url:
-                print(f'Error: no dev server found on localhost:{args.port}.',
-                      file=sys.stderr)
-                print('Start one with: hugo server', file=sys.stderr)
-                sys.exit(1)
+        server_url = probe_server(port=args.port)
+        if args.local_server and not server_url:
+            print(f'Error: no dev server found on localhost:{args.port}.',
+                  file=sys.stderr)
+            print('Start one with: hugo server', file=sys.stderr)
+            sys.exit(1)
+        if server_url:
+            print(f'Dev server detected at {server_url}')
         else:
-            # Auto-detect: probe the dev server, fall back to file mode.
-            server_url = probe_server(port=args.port)
-            if server_url:
-                print(f'Dev server detected at {server_url}')
-            else:
-                print('No dev server detected, checking local files instead.')
-                print('Start one with: hugo server')
-
+            print('No dev server detected, checking local files instead.')
+            print('Start one with: hugo server')
     if server_url:
         print(f'Checking links on {server_url}')
-    else:
-        # File mode: build site if needed (local only)
-        if not args.ci and not os.path.isdir(public_dir):
-            print('Building site...')
-            subprocess.run(
-                ['hugo', '--minify', '--baseURL', 'https://f4inx.github.io/'],
-                cwd=SCRIPT_DIR, check=True,
-            )
+    elif not args.ci and not os.path.isdir(public_dir):
+        print('Building site...')
+        subprocess.run(
+            ['hugo', '--minify', '--baseURL', 'https://f4inx.github.io/'],
+            cwd=SCRIPT_DIR, check=True,
+        )
+    return server_url
 
-    # Run LinkChecker via Python API
-    if server_url:
-        entry_url = server_url
-    else:
-        entry_url = public_dir + '/'
-    rows, row_times = run_linkchecker(public_dir, ignore_entries,
-                                      entry_url=entry_url, base_url=server_url,
-                                      ca_bundle=ca_bundle)
 
-    if not rows:
-        print('Error: LinkChecker did not produce any results.', file=sys.stderr)
-        sys.exit(1)
+def run_recheck(rows, config, state, recheck_rate):
+    """Recheck filtered/errored URLs with primp (browser impersonation).
 
-    # Recheck filtered URLs matching recheck patterns, plus URLs that
-    # errored in the main run, using primp (browser impersonation).
-    # Error URLs are rechecked regardless of patterns so that
-    # Cloudflare-protected targets are detected and cached instead of
-    # failing CI until a pattern is added by hand.
-    recheck_results = []
-    recheck_log = []
-    if config['recheck']:
-        filtered_urls = extract_ignored_urls(rows, config['silent'],
-                                             cached_urls=fresh_cached)
-        urls_to_recheck = {u for u in filtered_urls
-                           if any(p.search(u) for p in config['recheck'])}
-        urls_to_recheck |= {r.base_url for r in rows
-                            if _is_error(r) and r.base_url}
-        if urls_to_recheck:
-            _, recheck_results, recheck_log = recheck_urls(
-                sorted(urls_to_recheck),
-                rate=recheck_rate,
-                insecure_ssl=config['insecure_ssl'])
-            # Verify bot-blocked links against their host's current
-            # sitemap (see link-checker-fallback.md).
-            recheck_results = verify_blocked_with_sitemaps(
-                recheck_results, cache, config, rate=recheck_rate)
+    Args:
+        rows (list[UrlData]): url_data objects from the main run.
+        config (CheckerConfig): Parsed config.
+        state (CacheState): Cache and fresh_cached set.
+        recheck_rate (float): Requests per second.
 
-    # Print summary to stdout and, in CI, to GITHUB_STEP_SUMMARY
+    Returns:
+        tuple[list[RecheckResult], list[RecheckLogEntry]]: results, log.
+
+    Error URLs are rechecked regardless of patterns so that
+    Cloudflare-protected targets are detected and cached instead of
+    failing CI until a pattern is added by hand. Returns (results, log).
+    """
+    if not config.recheck:
+        return [], []
+    filtered_urls = extract_ignored_urls(rows, config.silent,
+                                        cached_urls=state.fresh_cached)
+    urls_to_recheck = {u for u in filtered_urls
+                       if any(p.search(u) for p in config.recheck)}
+    urls_to_recheck |= {r.base_url for r in rows
+                        if _is_error(r) and r.base_url}
+    if not urls_to_recheck:
+        return [], []
+    results, log, _stats = recheck_urls(
+        sorted(urls_to_recheck),
+        rate=recheck_rate,
+        insecure_ssl=config.insecure_ssl)
+    # Verify bot-blocked links against their host's current
+    # sitemap (see link-checker-fallback.md).
+    results = verify_blocked_with_sitemaps(results, state.cache, config,
+                                            rate=recheck_rate)
+    return results, log
+
+
+def write_outputs(args, run, recheck_results, recheck_log,
+                  config, state):
+    """Print the summary (stdout + GITHUB_STEP_SUMMARY in CI) and write
+    the failure/check reports and the --ignored file.
+
+    Args:
+        run (CheckRun): rows and parallel fetch times from run_linkchecker.
+        recheck_log (list[RecheckLogEntry]): Recheck log from run_recheck.
+        state (CacheState): Cache state.
+
+    Returns:
+        dict: the stats from print_summary."""
     step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
     public_ip = fetch_public_ip() if args.ci else None
     if public_ip:
@@ -1446,80 +1823,116 @@ def main():
             def out(s=''):
                 print(s, file=sys.stdout)
                 print(s, file=f)
-            stats = print_summary(rows, config['silent'], out=out,
-                                  cached_urls=fresh_cached, public_ip=public_ip,
-                                  recheck_results=recheck_results, cache=cache)
+            stats = print_summary(run.rows, config.silent, out=out,
+                                  cached_urls=state.fresh_cached,
+                                  public_ip=public_ip,
+                                  recheck_results=recheck_results,
+                                  cache=state.cache)
     else:
-        stats = print_summary(rows, config['silent'], cached_urls=fresh_cached,
-                              public_ip=public_ip, recheck_results=recheck_results,
-                              cache=cache)
+        stats = print_summary(run.rows, config.silent,
+                              cached_urls=state.fresh_cached,
+                              public_ip=public_ip,
+                              recheck_results=recheck_results,
+                              cache=state.cache)
 
-    # Write a diagnostics report for failing URLs; the CI workflow
-    # uploads it as an artifact for manual inspection.
+    # Diagnostics report for failing URLs; the CI workflow uploads it as
+    # an artifact for manual inspection.
     failure_log = os.path.join(SCRIPT_DIR, FAILURE_LOG_FILE)
-    n_fail = write_failure_report(rows, failure_log)
+    n_fail = write_failure_report(run.rows, failure_log)
     print(f'Failure diagnostics: {n_fail} failing URL(s) written to {failure_log}')
     check_log = os.path.join(SCRIPT_DIR, CHECK_LOG_FILE)
-    n_rows = write_check_report(rows, check_log, times=row_times,
+    n_rows = write_check_report(run.rows, check_log, times=run.times,
                                 recheck_log=recheck_log)
     print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
-    # Extract ignored URLs if requested
     if args.ignored:
-        urls = extract_ignored_urls(rows, config['silent'],
-                                    cached_urls=fresh_cached)
+        urls = extract_ignored_urls(run.rows, config.silent,
+                                    cached_urls=state.fresh_cached)
         with open(args.ignored, 'w') as f:
             for url in urls:
                 f.write(url + '\n')
         print(f'Ignored URLs written to {args.ignored}')
         print(f'Ignored: {len(urls)}')
+    return stats
 
-    # Update and save the cache with freshly checked external links
-    if use_cache:
-        now = datetime.now()
-        update_cache(cache, rows, now, ttl_range=config['cache_ttl_range'],
-                     rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
-        # Add successfully rechecked URLs to the cache
-        for url, status, ok, block, sitemap in recheck_results:
-            if ok:
-                cache[url] = {
-                    'result': str(status),
-                    'cached_at': now.isoformat(),
-                    'ttl_hours': random.uniform(*config['cache_ttl_range']),
-                }
-            elif block:
-                entry = {
-                    'result': str(status),
-                    'cached_at': now.isoformat(),
-                    block: True,
-                    'ttl_hours': random.uniform(*config['bot_cache_ttl_range']),
-                }
-                if sitemap:
-                    # Listed in the host's current sitemap: the link is
-                    # verified alive, so re-verify on the success cadence.
-                    entry['sitemap_verified'] = True
-                    entry['ttl_hours'] = random.uniform(
-                        *config['cache_ttl_range'])
-                cache[url] = entry
-            elif status in (429, 503):
-                # Transient rate-limit (e.g. web.archive.org throttling the
-                # runner IP, x-rl: 0): cache as rate-limited with a short
-                # TTL so it is re-verified on a later run instead of
-                # failing every run.
-                cache[url] = {
-                    'result': str(status),
-                    'cached_at': now.isoformat(),
-                    'rate_limited': True,
-                    'ttl_hours': config['rate_limit_recheck_ttl_hours'],
-                }
-        cache = prune_cache(cache)
-        save_cache(cache_path, cache)
-        checked = len(rows) - stats['cached']
-        print(f'Cache: {len(cache)} entries saved to {cache_path} '
-              f'({checked} links checked this run)')
 
-    # Fail CI when errors or warnings were found
-    if stats['errors'] > 0 or stats['warnings'] > 0:
+def update_and_save_cache(state, rows, recheck_results, config, n_cached):
+    """Fold this run's results into state.cache, prune and save it.
+
+    Args:
+        state (CacheState): cache_path selects whether saving happens.
+        n_cached (int): stats['cached'], for the log line."""
+    if state.cache_path is None:
+        return
+    now = datetime.now()
+    update_cache(state.cache, rows, now, ttl_range=config.cache_ttl_range,
+                 rate_limit_ttl_hours=config.rate_limit_cache_ttl_hours)
+    # Add successfully rechecked URLs to the cache
+    for r in recheck_results:
+        if r.ok:
+            state.cache[r.url] = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*config.cache_ttl_range),
+            )
+        elif r.block:
+            entry = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*config.bot_cache_ttl_range),
+                **{r.block: True},
+            )
+            if r.sitemap:
+                # Listed in the host's current sitemap: the link is
+                # verified alive, so re-verify on the success cadence.
+                entry.sitemap_verified = True
+                entry.ttl_hours = random.uniform(
+                    *config.cache_ttl_range)
+            state.cache[r.url] = entry
+        elif r.status in (429, 503):
+            # Transient rate-limit (e.g. web.archive.org throttling the
+            # runner IP, x-rl: 0): cache as rate-limited with a short
+            # TTL so it is re-verified on a later run instead of
+            # failing every run.
+            state.cache[r.url] = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=config.rate_limit_recheck_ttl_hours,
+                rate_limited=True,
+            )
+    state.cache = prune_cache(state.cache)
+    save_cache(state.cache_path, state.cache)
+    checked = len(rows) - n_cached
+    print(f'Cache: {len(state.cache)} entries saved to {state.cache_path} '
+          f'({checked} links checked this run)')
+
+
+def main():
+    args = parse_args()
+    base_dir, public_dir, config_path = resolve_paths(args)
+    ca_bundle = setup_ca_bundle(base_dir)
+    config = update_config(args, load_config(config_path))
+
+    state = prepare_cache(args, base_dir, config)
+    server_url = resolve_server(args, public_dir)
+    entry_url = server_url if server_url else public_dir + '/'
+    run = run_linkchecker(public_dir, state.ignore_entries,
+                          entry_url=entry_url, base_url=server_url,
+                          ca_bundle=ca_bundle)
+    if not run.rows:
+        print('Error: LinkChecker did not produce any results.', file=sys.stderr)
+        sys.exit(1)
+
+    recheck_results, recheck_log = run_recheck(run.rows, config, state,
+                                                 config.recheck_rate)
+    stats = write_outputs(args, run, recheck_results, recheck_log,
+                         config, state)
+    update_and_save_cache(state, run.rows, recheck_results, config,
+                          stats['cached'])
+
+    # Fail CI on errors only; warnings are reported in the summary but
+    # do not fail the job (a failing job mails the owner without details).
+    if stats['errors'] > 0:
         print(
             f"\nLink check failed: {stats['errors']} error(s), "
             f"{stats['warnings']} warning(s).",

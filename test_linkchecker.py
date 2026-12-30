@@ -110,21 +110,28 @@ class FakeClient:
 real_client = primp.Client
 primp.Client = FakeClient
 try:
-    lines, results, _log = lc.recheck_urls(
+    results, _log, stats = lc.recheck_urls(
         ['https://ok.example/', 'https://cf.example/',
          'https://akamai.example/', 'https://boom.example/'], rate=0)
+    lines = lc.format_recheck_lines(results, stats)
 finally:
     primp.Client = real_client
 
-by_url = {u: (status, ok, block, sitemap)
-          for u, status, ok, block, sitemap in results}
-check('recheck ok tuple', by_url['https://ok.example/'] == (200, True, None, None))
-check('recheck cloudflare tuple',
-      by_url['https://cf.example/'] == (403, False, 'cloudflare', None))
-check('recheck akamai tuple',
-      by_url['https://akamai.example/'] == (403, False, 'akamai', None))
-check('recheck exception tuple',
-      by_url['https://boom.example/'] == (None, False, None, None))
+by_url = {r.url: r for r in results}
+check('recheck ok result',
+      by_url['https://ok.example/'] == lc.RecheckResult(
+          url='https://ok.example/', status=200, ok=True, block=None))
+check('recheck cloudflare result',
+      by_url['https://cf.example/'] == lc.RecheckResult(
+          url='https://cf.example/', status=403, ok=False,
+          block='cloudflare'))
+check('recheck akamai result',
+      by_url['https://akamai.example/'] == lc.RecheckResult(
+          url='https://akamai.example/', status=403, ok=False,
+          block='akamai'))
+check('recheck exception result',
+      by_url['https://boom.example/'] == lc.RecheckResult(
+          url='https://boom.example/', status=None, ok=False, block=None))
 joined = '\n'.join(lines)
 check('recheck lines split cloudflare/akamai',
       '🛡️ Cloudflare |     1' in joined and '🛡️ Akamai |     1' in joined)
@@ -133,20 +140,22 @@ check('recheck lines split cloudflare/akamai',
 FakeClient.instances = 0
 primp.Client = FakeClient
 try:
-    _, retry_results, _ = lc.recheck_urls(['https://flaky.example/'], rate=0)
+    retry_results, _, _ = lc.recheck_urls(['https://flaky.example/'], rate=0)
 finally:
     primp.Client = real_client
 check('chrome-failing url succeeds on safari retry',
-      retry_results == [('https://flaky.example/', 200, True, None, None)])
+      retry_results == [lc.RecheckResult(url='https://flaky.example/',
+                                         status=200, ok=True, block=None)])
 check('retry client was created', FakeClient.instances == 2)
 FakeClient.instances = 0
 primp.Client = FakeClient
 try:
-    _, boom_results, _ = lc.recheck_urls(['https://boom.example/'], rate=0)
+    boom_results, _, _ = lc.recheck_urls(['https://boom.example/'], rate=0)
 finally:
     primp.Client = real_client
 check('url failing on both fingerprints is an exception',
-      boom_results == [('https://boom.example/', None, False, None, None)])
+      boom_results == [lc.RecheckResult(url='https://boom.example/',
+                                        status=None, ok=False, block=None)])
 check('retry client reused for second failure', FakeClient.instances == 2)
 
 # --- print_summary: separate Cloudflare/Akamai counts ---
@@ -158,10 +167,13 @@ def collect(s=''):
 
 
 recheck_results = [
-    ('https://ok.example/', 200, True, None, None),
-    ('https://cf.example/', 403, False, 'cloudflare', None),
-    ('https://akamai.example/', 403, False, 'akamai', None),
-    ('https://fail.example/', 404, False, None, None),
+    lc.RecheckResult(url='https://ok.example/', status=200, ok=True, block=None),
+    lc.RecheckResult(url='https://cf.example/', status=403, ok=False,
+                     block='cloudflare'),
+    lc.RecheckResult(url='https://akamai.example/', status=403, ok=False,
+                     block='akamai'),
+    lc.RecheckResult(url='https://fail.example/', status=404, ok=False,
+                     block=None),
 ]
 lc.print_summary([], [], out=collect, recheck_results=recheck_results)
 summary = '\n'.join(out_lines)
@@ -187,13 +199,15 @@ def collect2(s=''):
 
 
 cache = {
-    'https://cf-old.example/': {'result': '403', 'cloudflare': True,
-                                'cached_at': datetime.now().isoformat()},
-    'https://akamai-old.example/': {'result': '403', 'akamai': True,
-                                    'cached_at': datetime.now().isoformat()},
-    'https://sv-old.example/': {'result': '403', 'akamai': True,
-                                'sitemap_verified': True,
-                                'cached_at': datetime.now().isoformat()},
+    'https://cf-old.example/': lc.CacheEntry(
+        result='403', cloudflare=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
+    'https://akamai-old.example/': lc.CacheEntry(
+        result='403', akamai=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
+    'https://sv-old.example/': lc.CacheEntry(
+        result='403', akamai=True, sitemap_verified=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
 }
 lc.print_summary([], [], out=collect2, cache=cache,
                  cached_urls=set(cache))
@@ -220,8 +234,10 @@ def collect3(s=''):
 
 
 sv_results = [
-    ('https://blocked.example/a.html', 403, False, 'akamai', True),
-    ('https://blocked.example/missing.html', 403, False, 'akamai', False),
+    lc.RecheckResult(url='https://blocked.example/a.html', status=403, ok=False,
+                     block='akamai', sitemap=True),
+    lc.RecheckResult(url='https://blocked.example/missing.html', status=403,
+                     ok=False, block='akamai', sitemap=False),
 ]
 lc.print_summary([], [], out=collect3, recheck_results=sv_results)
 summary3 = '\n'.join(out_lines3)
@@ -326,11 +342,16 @@ cfg = lc.load_config(os.path.join(SCRIPT_DIR, 'linkchecker-config.yaml'))
 
 def make_results():
     return [
-        (f'https://{HOST}/a.html', 403, False, 'akamai', None),
-        (f'https://{HOST}/c.html', 403, False, 'cloudflare', None),
-        (f'https://{HOST}/missing.html', 403, False, 'akamai', None),
-        ('https://ok.example/', 200, True, None, None),
-        ('https://nositemap.example/x', 403, False, 'cloudflare', None),
+        lc.RecheckResult(url=f'https://{HOST}/a.html', status=403, ok=False,
+                         block='akamai'),
+        lc.RecheckResult(url=f'https://{HOST}/c.html', status=403, ok=False,
+                         block='cloudflare'),
+        lc.RecheckResult(url=f'https://{HOST}/missing.html', status=403,
+                         ok=False, block='akamai'),
+        lc.RecheckResult(url='https://ok.example/', status=200, ok=True,
+                         block=None),
+        lc.RecheckResult(url='https://nositemap.example/x', status=403,
+                         ok=False, block='cloudflare'),
     ]
 
 
@@ -340,21 +361,21 @@ try:
     out = lc.verify_blocked_with_sitemaps(make_results(), vcache, cfg, rate=0)
 finally:
     primp.Client = real_client
-by_url = {u: sitemap for u, status, ok, block, sitemap in out}
+by_url = {r.url: r for r in out}
 check('sitemap hit (akamai, first child)',
-      by_url[f'https://{HOST}/a.html'] is True)
+      by_url[f'https://{HOST}/a.html'].sitemap is True)
 check('sitemap hit (cloudflare, second child)',
-      by_url[f'https://{HOST}/c.html'] is True)
+      by_url[f'https://{HOST}/c.html'].sitemap is True)
 check('sitemap miss (not listed)',
-      by_url[f'https://{HOST}/missing.html'] is False)
-check('sitemap None for ok link', by_url['https://ok.example/'] is None)
+      by_url[f'https://{HOST}/missing.html'].sitemap is False)
+check('sitemap None for ok link', by_url['https://ok.example/'].sitemap is None)
 check('sitemap None for host without sitemap',
-      by_url['https://nositemap.example/x'] is None)
+      by_url['https://nositemap.example/x'].sitemap is None)
 check('sitemap set cached per host',
-      vcache.get(f'__sitemaps__{HOST}', {}).get('children')
+      vcache[f'__sitemaps__{HOST}'].children
       == [f'https://{HOST}/sitemap_a.xml', f'https://{HOST}/sitemap_b.xml'])
 check('cached sitemap set has success ttl',
-      7 * 24 <= vcache[f'__sitemaps__{HOST}']['ttl_hours'] <= 14 * 24)
+      7 * 24 <= vcache[f'__sitemaps__{HOST}'].ttl_hours <= 14 * 24)
 n_calls_first = len(SitemapFakeClient.calls)
 
 # second cycle: cached sitemap set must skip robots.txt and the index
@@ -370,19 +391,21 @@ check('second cycle reuses cached sitemap set',
 check('second cycle still fetches children',
       calls_second.count(f'https://{HOST}/sitemap_a.xml') == 1)
 check('second cycle same verdicts',
-      {u: s for u, s, ok, b, s in out2}
-      == {u: s for u, s, ok, b, s in out})
+      {r.url: r for r in out2}
+      == {r.url: r for r in out})
 
 # no blocked links -> no fetches at all
 SitemapFakeClient.calls = []
 primp.Client = SitemapFakeClient
 try:
     out3 = lc.verify_blocked_with_sitemaps(
-        [('https://ok.example/', 200, True, None, None)], {}, cfg, rate=0)
+        [lc.RecheckResult(url='https://ok.example/', status=200, ok=True,
+                         block=None)],
+        {}, cfg, rate=0)
 finally:
     primp.Client = real_client
 check('no blocked links means no sitemap fetches',
-      SitemapFakeClient.calls == [] and out3[0][4] is None)
+      SitemapFakeClient.calls == [] and out3[0].sitemap is None)
 
 # size budget: an over-cap child sitemap is not parsed
 big_child = ('<?xml version="1.0"?><urlset>'
@@ -399,25 +422,26 @@ lc.SITEMAP_MAX_BYTES_PER_SITEMAP = 100
 primp.Client = SitemapFakeClient
 try:
     out4 = lc.verify_blocked_with_sitemaps(
-        [(f'https://{HOST}/u0.html', 403, False, 'akamai', None)], {}, cfg,
+        [lc.RecheckResult(url=f'https://{HOST}/u0.html', status=403, ok=False,
+                          block='akamai')], {}, cfg,
         rate=0)
 finally:
     primp.Client = real_client
     lc.SITEMAP_MAX_BYTES_PER_SITEMAP = real_cap
 check('over-cap child sitemap is skipped (miss, never fails)',
-      out4[0][4] is False)
+      out4[0].sitemap is False)
 
 # --- TTL bands (regression) ---
 cache5 = {}
 now = datetime.now()
 lc.update_cache(cache5, [ud(f'https://site{i}.com/') for i in range(100)], now)
-ttls = [e['ttl_hours'] for e in cache5.values()]
+ttls = [e.ttl_hours for e in cache5.values()]
 check('success ttls within [7,14] days', all(7 * 24 <= t <= 14 * 24 for t in ttls))
-check('bot_cache_ttl_range from config', cfg['bot_cache_ttl_range'] == (30 * 24, 45 * 24))
+check('bot_cache_ttl_range from config', cfg.bot_cache_ttl_range == (30 * 24, 45 * 24))
 
 # --- config: the edn.com link stays checked (recheck, not ignore) ---
-ignore_patterns = [p.pattern for p in cfg['ignore']]
-recheck_patterns = [p.pattern for p in cfg['recheck']]
+ignore_patterns = [p.pattern for p in cfg.ignore]
+recheck_patterns = [p.pattern for p in cfg.recheck]
 check('edn.com stays checked (recheck, not ignore)',
       r'^https://www\.edn\.com$' in recheck_patterns
       and r'^https://www\.edn\.com$' not in ignore_patterns)
@@ -431,17 +455,17 @@ cache6 = {}
 lc.update_cache(cache6, [rate_limited_ud], now)
 entry = cache6.get(rate_limited_ud.base_url)
 check('rate-limited url is cached', entry is not None)
-check('rate-limited entry flagged', bool(entry and entry.get('rate_limited')))
+check('rate-limited entry flagged', bool(entry and entry.rate_limited))
 check('rate-limited ttl is 7 days',
-      bool(entry) and entry['ttl_hours'] == 7 * 24)
+      bool(entry) and entry.ttl_hours == 7 * 24)
 check('rate-limited result stored',
-      bool(entry) and entry['result'] == '429 Too Many Requests')
+      bool(entry) and entry.result == '429 Too Many Requests')
 
 # fresh within the TTL, expired after it
 fresh = lc.get_fresh_cached_urls(cache6, ttl_hours=24)
 check('rate-limited entry fresh after 1 day',
       rate_limited_ud.base_url in fresh)
-cache6[rate_limited_ud.base_url]['cached_at'] = (
+cache6[rate_limited_ud.base_url].cached_at = (
     now - timedelta(hours=7 * 24 + 1)).isoformat()
 fresh = lc.get_fresh_cached_urls(cache6, ttl_hours=24)
 check('rate-limited entry expired after 7 days',
@@ -462,18 +486,18 @@ check('rate-limited kept alongside pops',
 
 # config: rate_limit_cache_ttl_hours parsed, overridable, validated
 check('rate_limit_cache_ttl_hours from config',
-      cfg['rate_limit_cache_ttl_hours'] == 168)
+      cfg.rate_limit_cache_ttl_hours == 168)
 import tempfile
 with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as f:
     f.write('rate_limit_cache_ttl_hours: 336\n')
     bad_cfg_path = f.name
 try:
     check('rate_limit_cache_ttl_hours override',
-          lc.load_config(bad_cfg_path)['rate_limit_cache_ttl_hours'] == 336)
+          lc.load_config(bad_cfg_path).rate_limit_cache_ttl_hours == 336)
     with open(bad_cfg_path, 'w') as f:
         f.write('rate_limit_cache_ttl_hours: oops\n')
     check('invalid rate_limit_cache_ttl_hours falls back to default',
-          lc.load_config(bad_cfg_path)['rate_limit_cache_ttl_hours'] == 168)
+          lc.load_config(bad_cfg_path).rate_limit_cache_ttl_hours == 168)
 finally:
     os.unlink(bad_cfg_path)
 
@@ -486,12 +510,12 @@ def collect4(s=''):
 
 
 rl_cache = {
-    rate_limited_ud.base_url: {
-        'result': '429 Too Many Requests',
-        'rate_limited': True,
-        'cached_at': datetime.now().isoformat(),
-        'ttl_hours': 168,
-    },
+    rate_limited_ud.base_url: lc.CacheEntry(
+        result='429 Too Many Requests',
+        rate_limited=True,
+        cached_at=datetime.now().isoformat(),
+        ttl_hours=168,
+    ),
 }
 lc.print_summary([], [], out=collect4, cache=rl_cache,
                  cached_urls=set(rl_cache))

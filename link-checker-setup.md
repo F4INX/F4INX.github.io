@@ -55,9 +55,11 @@ Scalar settings:
   throttled, not that the link is dead, so the result is cached (168,
   i.e. 7 days) instead of failing CI on every daily run. Cached
   rate-limited links are listed under "Rate-limited (cached)" in the
-  summary so they stay visible. Scope note: only the main LinkChecker
-  run caches 429s this way — a 429 returned during the primp recheck
-  is not cached and simply counts as a recheck failure
+  summary so they stay visible. A 429 or 503 returned during the
+  primp recheck is also cached as rate-limited, but under
+  `rate_limit_recheck_ttl_hours` (24) instead, since those limits
+  reset in hours rather than days; both are reported as warnings,
+  not errors
 
 Other settings are set directly in code:
 
@@ -65,6 +67,19 @@ Other settings are set directly in code:
 - `sslverify` — on by default (LinkChecker default)
 - `localwebroot` — set to the `public/` path in file mode, unused in server mode
 - `useragent` — browser-like User-Agent to avoid 403 bot detection
+
+### Code conventions
+
+- Structured records passed between functions (e.g. `RecheckResult`,
+  `RecheckLogEntry`) are **dataclasses, not NamedTuples** — prefer
+  `@dataclass` for new ones. Attribute access (`r.status`) reads better
+  than positional unpacking at the many consumption sites, and dataclasses
+  can grow methods. Construct them with keyword arguments; keep obvious
+  short calls on one line, and use one argument per line for anything
+  longer or not obvious.
+- One-off primp clients that may never be used (Safari retry client,
+  insecure-SSL client) are wrapped in `LazyClient(...)`, which builds
+  the client on first `.get()`.
 
 ### Filtered sites
 
@@ -76,8 +91,7 @@ primp (browser impersonation). Notable entries:
   (Akamai bot protection, silent redirects)
 - `recheck`: `www.analog.com` (Akamai blocks article pages for datacenter
   IPs), `www.edn.com`, `www.everythingrf.com` (Cloudflare),
-  `product.tdk.com`, `upload.wikimedia.org` (rate limits),
-  `web.archive.org`, `www.researchgate.net` (Cloudflare),
+  `product.tdk.com`, `web.archive.org`, `www.researchgate.net` (Cloudflare),
   `www.hindawi.com` (Cloudflare), `electronics.stackexchange.com`
   (Cloudflare), `mcalc.sourceforge.net` (Cloudflare),
   `dx.doi.org/10.1155/2013/232317` (DOI redirect to a Cloudflare-protected
@@ -146,5 +160,6 @@ successful links are skipped for a random 7-14 days, bot-blocked links
 (Cloudflare, Akamai) for a random 30-45 days, and entries older than
 60 days are pruned.
 
-The check is blocking: the job fails when errors or warnings are found.
-Recheck errors and bot-blocked sites are reported but do not fail the job.
+The check is blocking on errors: the job fails when errors are found.
+Warnings, recheck errors and bot-blocked sites are reported in the summary
+but do not fail the job (a failing job mails the owner without details).

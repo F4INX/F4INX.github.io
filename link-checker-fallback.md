@@ -1,12 +1,14 @@
 # Link checker fallback for bot-blocked links
 
 When the primp recheck gets a bot-protection block (Cloudflare, Akamai), the
-link cannot be verified live from a datacenter IP. Since the "Detect Akamai
-bot blocks" commit, blocked links are cached for a random 30-45 days
-(`bot_cache_ttl_range` in `linkchecker-config.yaml`) and re-probed later. The
-open question is what to do between re-probes: how to gain confidence that a
-blocked link is still alive using current information, rather than an archive
-of the past.
+link cannot be verified live from a datacenter IP. Blocked links are cached
+for a random 30-45 days (`bot_cache_ttl_range` in `linkchecker-config.yaml`)
+and re-probed later, and between re-probes they are verified against their
+host's current sitemap (implemented in `linkchecker.py`,
+`verify_blocked_with_sitemaps` — see the conclusion and implementation notes
+below). The question that drove this document was how to gain confidence
+that a blocked link is still alive using current information, rather than an
+archive of the past.
 
 ## Options evaluated
 
