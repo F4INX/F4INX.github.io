@@ -1306,9 +1306,31 @@ def write_check_report(rows, path, times=None, recheck_log=None):
     return len(rows)
 
 
-def print_summary(rows, silent_patterns, out=print, cached_urls=None,
-                  public_ip=None, recheck_results=None, cache=None):
-    """Print formatted summary to stdout. Returns the stats dict."""
+@dataclass
+class SummaryData:
+    """Everything computed from a run before rendering the summary."""
+    stats: dict
+    recovered: set
+    recheck_results: list
+    recheck_ok: int = 0
+    recheck_fail: int = 0
+    recheck_rate_limited: int = 0
+    recheck_cloudflare: int = 0
+    recheck_akamai: int = 0
+    recheck_sitemap: int = 0
+    cached_cloudflare: list = field(default_factory=list)
+    cached_akamai: list = field(default_factory=list)
+    cached_sitemap: list = field(default_factory=list)
+    cached_rate_limited: list = field(default_factory=list)
+    recheck_urls_set: set = field(default_factory=set)
+
+
+def compute_summary(rows, cached_urls, recheck_results, cache):
+    """Compute the stats, recheck counts and cached groups.
+
+    Returns:
+        SummaryData: everything print_summary renders.
+    """
     # Error URLs cleared by the primp recheck: either the target
     # responds to a browser-like client (link works, not an error), or
     # it is a bot-protection block, which is cached and reported
@@ -1321,36 +1343,28 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     stats = count_status(rows, cached_urls=cached_urls, cache=cache,
                          recovered=recovered)
 
-    # Compute recheck stats
-    recheck_ok = 0
-    recheck_fail = 0
-    recheck_rate_limited = 0
-    recheck_cloudflare = 0
-    recheck_akamai = 0
-    recheck_sitemap = 0
+    data = SummaryData(stats=stats, recovered=recovered,
+                       recheck_results=recheck_results or [])
     if recheck_results:
         for r in recheck_results:
             if r.block:
                 if r.sitemap:
-                    recheck_sitemap += 1
+                    data.recheck_sitemap += 1
                 elif r.block == 'cloudflare':
-                    recheck_cloudflare += 1
+                    data.recheck_cloudflare += 1
                 else:
-                    recheck_akamai += 1
+                    data.recheck_akamai += 1
             elif r.ok:
-                recheck_ok += 1
+                data.recheck_ok += 1
             elif r.status in (429, 503):
                 # Transient rate-limit (cached as rate-limited): a
                 # warning, not an error.
-                recheck_rate_limited += 1
+                data.recheck_rate_limited += 1
             else:
-                recheck_fail += 1
+                data.recheck_fail += 1
+            data.recheck_urls_set.add(r.url)
 
     # Cached bot-blocked URLs (from cache, not rechecked this run)
-    cached_cloudflare = []
-    cached_akamai = []
-    cached_sitemap = []
-    cached_rate_limited = []
     if cache and cached_urls:
         for url, entry in cache.items():
             if url not in cached_urls:
@@ -1358,24 +1372,23 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             if not isinstance(entry, CacheEntry):
                 continue
             if entry.sitemap_verified:
-                cached_sitemap.append((url, int(entry.result)))
+                data.cached_sitemap.append((url, int(entry.result)))
             elif entry.cloudflare:
-                cached_cloudflare.append((url, int(entry.result)))
+                data.cached_cloudflare.append((url, int(entry.result)))
             elif entry.akamai:
-                cached_akamai.append((url, int(entry.result)))
+                data.cached_akamai.append((url, int(entry.result)))
             elif entry.rate_limited:
-                cached_rate_limited.append(url)
-    cached_cloudflare.sort()
-    cached_akamai.sort()
-    cached_sitemap.sort()
-    cached_rate_limited.sort()
+                data.cached_rate_limited.append(url)
+    data.cached_cloudflare.sort()
+    data.cached_akamai.sort()
+    data.cached_sitemap.sort()
+    data.cached_rate_limited.sort()
+    return data
 
-    # Build set of rechecked URLs to exclude from filtered list
-    recheck_urls_set = set()
-    if recheck_results:
-        for r in recheck_results:
-            recheck_urls_set.add(r.url)
 
+def _print_table(out, data, public_ip):
+    """Print the runner IP line and the status table."""
+    stats = data.stats
     if public_ip:
         out(f'**Runner IP:** {public_ip}')
         out()
@@ -1384,47 +1397,50 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     out()
     out( '| Status                       | Count |')
     out( '|------------------------------|-------|')
-    out(f'| 🔍 Total                     | {stats['total']:>5} |')
-    out(f'| ✅ Successful                | {stats['ok']:>5} |')
-    out(f'| 🔀 Redirected                | {stats['redirects']:>5} |')
-    out(f'| 👻 Filtered (ignore list)    | {stats['filtered']:>5} |')
-    out(f'| 👻 Ignored (e.g. mailto: )    | {stats['ignored']:>5} |')
+    out(f'| 🔍 Total                     | {stats["total"]:>5} |')
+    out(f'| ✅ Successful                | {stats["ok"]:>5} |')
+    out(f'| 🔀 Redirected                | {stats["redirects"]:>5} |')
+    out(f'| 👻 Filtered (ignore list)    | {stats["filtered"]:>5} |')
+    out(f'| 👻 Ignored (e.g. mailto: )    | {stats["ignored"]:>5} |')
     if stats['cached'] > 0:
-        out(f'| 💾 Cached (skipped)          | {stats['cached']:>5} |')
+        out(f'| 💾 Cached (skipped)          | {stats["cached"]:>5} |')
         if stats['cached_redirects'] > 0:
-            out(f'|  └─ 🔀 Cached redirects       | {stats['cached_redirects']:>5} |')
-    out(f'| ⚠️ Warnings                   | {stats['warnings']:>5} |')
-    out(f'| ❌ Errors                     | {stats['errors']:>5} |')
-    if recheck_results:
-        out(f'| 🔄 Rechecked (primp)         | {recheck_ok:>5} |')
-        out(f'| ❌ Recheck errors             | {recheck_fail:>5} |')
-        if recheck_rate_limited:
-            out(f'| ⏳ Recheck rate-limited (cached) | {recheck_rate_limited:>5} |')
-        if recheck_cloudflare:
-            out(f'| 🛡️ Cloudflare blocked        | {recheck_cloudflare:>5} |')
-        if recheck_akamai:
-            out(f'| 🛡️ Akamai blocked             | {recheck_akamai:>5} |')
-        if recheck_sitemap:
-            out(f'| 📄 Sitemap-verified           | {recheck_sitemap:>5} |')
-    if cached_cloudflare:
-        out(f'| 🛡️ Cloudflare (cached)       | {len(cached_cloudflare):>5} |')
-    if cached_akamai:
-        out(f'| 🛡️ Akamai (cached)           | {len(cached_akamai):>5} |')
-    if cached_sitemap:
-        out(f'| 📄 Sitemap-verified (cached)  | {len(cached_sitemap):>5} |')
-    if cached_rate_limited:
-        out(f'| ⏳ Rate-limited (cached)      | {len(cached_rate_limited):>5} |')
+            out(f'|  └🔀 Cached redirects       | {stats["cached_redirects"]:>5} |')
+    out(f'| ⚠️ Warnings                   | {stats["warnings"]:>5} |')
+    out(f'| ❌ Errors                     | {stats["errors"]:>5} |')
+    if data.recheck_results:
+        out(f'| 🔄 Rechecked (primp)         | {data.recheck_ok:>5} |')
+        out(f'| ❌ Recheck errors             | {data.recheck_fail:>5} |')
+        if data.recheck_rate_limited:
+            out(f'| ⏳ Recheck rate-limited (cached) | {data.recheck_rate_limited:>5} |')
+        if data.recheck_cloudflare:
+            out(f'| 🛡️ Cloudflare blocked        | {data.recheck_cloudflare:>5} |')
+        if data.recheck_akamai:
+            out(f'| 🛡️ Akamai blocked             | {data.recheck_akamai:>5} |')
+        if data.recheck_sitemap:
+            out(f'| 📄 Sitemap-verified           | {data.recheck_sitemap:>5} |')
+    if data.cached_cloudflare:
+        out(f'| 🛡️ Cloudflare (cached)       | {len(data.cached_cloudflare):>5} |')
+    if data.cached_akamai:
+        out(f'| 🛡️ Akamai (cached)           | {len(data.cached_akamai):>5} |')
+    if data.cached_sitemap:
+        out(f'| 📄 Sitemap-verified (cached)  | {len(data.cached_sitemap):>5} |')
+    if data.cached_rate_limited:
+        out(f'| ⏳ Rate-limited (cached)      | {len(data.cached_rate_limited):>5} |')
     out()
 
-    # Errors
+
+def _print_run_sections(out, rows, silent_patterns, cached_urls, cache, data):
+    """Print errors, warnings, redirects, cached redirects and the
+    filtered/ignored list."""
+    stats = data.stats
     if stats['errors'] > 0:
         out('### Errors')
         out()
-        for err in extract_errors(rows, recovered):
+        for err in extract_errors(rows, data.recovered):
             out(err)
         out()
 
-    # Warnings
     if stats['warnings'] > 0:
         out('### Warnings')
         out()
@@ -1432,7 +1448,6 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
             out(warn)
         out()
 
-    # Redirects
     redirects = extract_redirects(rows)
     if redirects:
         out('### Redirects')
@@ -1461,94 +1476,122 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     out()
     for url in extract_ignored_urls(rows, silent_patterns,
                                      cached_urls=cached_urls):
-        if url not in recheck_urls_set:
+        if url not in data.recheck_urls_set:
             out(f'- {url}')
     out()
 
-    # Rechecked links detail (primp)
-    if recheck_results:
-        # Results that are not bot-protection blocks
-        non_blocked = [(r.url, r.status, r.ok)
-                       for r in recheck_results
-                       if not r.block]
-        if non_blocked:
-            out('### Rechecked links (primp, browser impersonation)')
-            out()
-            for url, status, ok in non_blocked:
-                if ok:
-                    out(f'- ✅ {status} {url}')
-                elif status in (429, 503):
-                    out(f'- ⏳ {status} {url} (cached as rate-limited)')
-                elif status is not None:
-                    out(f'- ❌ {status} {url}')
-                else:
-                    out(f'- ❌ (exception) {url}')
-            out()
 
-        # Cloudflare-blocked results (fresh)
-        cf_results = [(r.url, r.status)
+def _print_recheck_sections(out, data):
+    """Print the primp recheck detail sections."""
+    recheck_results = data.recheck_results
+    if not recheck_results:
+        return
+    # Results that are not bot-protection blocks
+    non_blocked = [(r.url, r.status, r.ok)
+                   for r in recheck_results
+                   if not r.block]
+    if non_blocked:
+        out('### Rechecked links (primp, browser impersonation)')
+        out()
+        for url, status, ok in non_blocked:
+            if ok:
+                out(f'- ✅ {status} {url}')
+            elif status in (429, 503):
+                out(f'- ⏳ {status} {url} (cached as rate-limited)')
+            elif status is not None:
+                out(f'- ❌ {status} {url}')
+            else:
+                out(f'- ❌ (exception) {url}')
+        out()
+
+    # Cloudflare-blocked results (fresh)
+    cf_results = [(r.url, r.status)
+                  for r in recheck_results
+                  if r.block == 'cloudflare' and not r.sitemap]
+    if cf_results:
+        out('### Cloudflare-blocked sites (cached 30-45 days)')
+        out()
+        for url, status in cf_results:
+            out(f'- 🛡️ {status} {url}')
+        out()
+
+    # Akamai-blocked results (fresh)
+    akamai_results = [(r.url, r.status)
                       for r in recheck_results
-                      if r.block == 'cloudflare' and not r.sitemap]
-        if cf_results:
-            out('### Cloudflare-blocked sites (cached 30-45 days)')
-            out()
-            for url, status in cf_results:
-                out(f'- 🛡️ {status} {url}')
-            out()
+                      if r.block == 'akamai' and not r.sitemap]
+    if akamai_results:
+        out('### Akamai-blocked sites (cached 30-45 days)')
+        out()
+        for url, status in akamai_results:
+            out(f'- 🛡️ {status} {url}')
+        out()
 
-        # Akamai-blocked results (fresh)
-        akamai_results = [(r.url, r.status)
-                          for r in recheck_results
-                          if r.block == 'akamai' and not r.sitemap]
-        if akamai_results:
-            out('### Akamai-blocked sites (cached 30-45 days)')
-            out()
-            for url, status in akamai_results:
-                out(f'- 🛡️ {status} {url}')
-            out()
+    # Sitemap-verified bot-blocked results (fresh)
+    sitemap_results = [(r.url, r.status, r.block)
+                       for r in recheck_results
+                       if r.sitemap]
+    if sitemap_results:
+        out('### Sitemap-verified bot-blocked links (cached 7-14 days)')
+        out()
+        for url, status, block in sitemap_results:
+            out(f'- 📄 {status} {url} ({block})')
+        out()
 
-        # Sitemap-verified bot-blocked results (fresh)
-        sitemap_results = [(r.url, r.status, r.block)
-                           for r in recheck_results
-                           if r.sitemap]
-        if sitemap_results:
-            out('### Sitemap-verified bot-blocked links (cached 7-14 days)')
-            out()
-            for url, status, block in sitemap_results:
-                out(f'- 📄 {status} {url} ({block})')
-            out()
 
-    # Cached bot-blocked sites (not rechecked this run)
-    if cached_cloudflare:
+def _print_cached_sections(out, data):
+    """Print the cached bot-blocked and rate-limited sections."""
+    if data.cached_cloudflare:
         out('### Cloudflare-blocked sites (from cache, still within TTL)')
         out()
-        for url, status in cached_cloudflare:
+        for url, status in data.cached_cloudflare:
             out(f'- 🛡️ {status} {url}')
         out()
-    if cached_akamai:
+    if data.cached_akamai:
         out('### Akamai-blocked sites (from cache, still within TTL)')
         out()
-        for url, status in cached_akamai:
+        for url, status in data.cached_akamai:
             out(f'- 🛡️ {status} {url}')
         out()
-    if cached_sitemap:
+    if data.cached_sitemap:
         out('### Sitemap-verified bot-blocked links '
             '(from cache, still within TTL)')
         out()
-        for url, status in cached_sitemap:
+        for url, status in data.cached_sitemap:
             out(f'- 📄 {status} {url}')
         out()
 
     # Rate-limited sites (not requested this run, cached within TTL)
-    if cached_rate_limited:
+    if data.cached_rate_limited:
         out('### Rate-limited links (from cache, still within TTL)')
         out()
-        for url in cached_rate_limited:
+        for url in data.cached_rate_limited:
             out(f'- ⏳ 429 {url}')
         out()
 
-    out(f"That's it. {stats['total']} links checked. {stats['warnings']} warnings, {stats['errors']} errors.")
 
+def print_summary(rows, silent_patterns, out=print, cached_urls=None,
+                  public_ip=None, recheck_results=None, cache=None):
+    """Print the formatted summary. Returns the stats dict.
+
+    Args:
+        rows (list[UrlData]): url_data objects from the main run.
+        silent_patterns (list[re.Pattern]): silent-ignore patterns.
+        out: Line output callable (print, or a tee to the step summary).
+        cached_urls (set[str], optional): URLs skipped via the cache.
+        public_ip (str, optional): Runner IP shown above the table.
+        recheck_results (list[RecheckResult], optional): primp results.
+        cache (dict, optional): Full cache dict.
+
+    Returns:
+        dict: the stats from count_status.
+    """
+    data = compute_summary(rows, cached_urls, recheck_results, cache)
+    _print_table(out, data, public_ip)
+    _print_run_sections(out, rows, silent_patterns, cached_urls, cache, data)
+    _print_recheck_sections(out, data)
+    _print_cached_sections(out, data)
+    stats = data.stats
+    out(f"That's it. {stats['total']} links checked. {stats['warnings']} warnings, {stats['errors']} errors.")
     return stats
 
 
