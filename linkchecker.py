@@ -209,10 +209,19 @@ def fetch_public_ip(timeout=5):
     return f'IPv4: {ipv4 or "none"} | IPv6: {ipv6 or "none"}'
 
 
+@dataclass
+class ParserVars:
+    """Shared context for the config parsers: the CheckerConfig being
+    filled, the raw YAML data, and the config file path for warnings."""
+    result: 'CheckerConfig'
+    data: dict
+    path: Optional[str]
+
+
 def _parse_float(vars, key, default):
     """Parse a float config value into result[key]; warn and fall
     back to the default when the config value is invalid."""
-    result, data, path = vars['result'], vars['data'], vars['path']
+    result, data, path = vars.result, vars.data, vars.path
     try:
         result[key] = float(data.get(key, default))
     except (TypeError, ValueError):
@@ -224,7 +233,7 @@ def _parse_float(vars, key, default):
 def _parse_ttl_range(vars, key, default):
     """Parse a [min, max] TTL range in days into result[key], in
     hours; fall back to the default (hours) when missing/invalid."""
-    result, data, path = vars['result'], vars['data'], vars['path']
+    result, data, path = vars.result, vars.data, vars.path
     value = data.get(key)
     if value is None:
         result[key] = default
@@ -244,7 +253,7 @@ def _parse_ttl_range(vars, key, default):
 def _parse_patterns(vars, section):
     """Compile the regex patterns of one config section into
     result[section]; invalid patterns are skipped with a warning."""
-    result, data, path = vars['result'], vars['data'], vars['path']
+    result, data, path = vars.result, vars.data, vars.path
     patterns = []
     for line in data.get(section, []) or []:
         try:
@@ -267,7 +276,7 @@ def load_config(path):
         with open(path, encoding='utf-8') as f:
             data = yaml.safe_load(f) or {}
 
-    vars = {'result': result, 'data': data, 'path': path}
+    vars = ParserVars(result=result, data=data, path=path)
     _parse_float(vars, 'recheck_rate', DEFAULT_RECHECK_RATE)
     _parse_float(vars, 'rate_limit_cache_ttl_hours',
                  DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS)
