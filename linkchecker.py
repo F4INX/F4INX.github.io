@@ -894,46 +894,39 @@ def _recheck_one(url, primary_client, retry_client, log):
     return result
 
 
+@dataclass
+class RecheckStats:
+    """Tallies over one recheck pass."""
+    ok: int = 0
+    fail: int = 0
+    cloudflare: int = 0
+    akamai: int = 0
+
+
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
 
     Args:
         urls (list[str]): URLs to recheck.
-        rate (float): Requests per second (0 for no limit).
-        insecure_ssl (list[re.Pattern]): Regex patterns rechecked with TLS verification off.
+        rate (float): Requests per second (0 for no limit), paced to
+            avoid tripping bot protection.
+        insecure_ssl (list[re.Pattern]): Regex patterns rechecked with
+            TLS verification off.
 
     Returns:
-        tuple[list[str], list[RecheckResult], list[RecheckLogEntry]]:
-        summary lines, results, log.
-
-    Requests are paced at `rate` per second to avoid tripping bot
-    protection. Requests that fail with the Chrome fingerprint are
-    retried once with a Safari fingerprint (some sites, e.g. edn.com,
-    reset connections for Chrome but answer Safari). Returns (lines,
-    results, log) where lines is a list of strings
-    for the summary, results is a list of RecheckResult dataclasses,
-    and log holds RecheckLogEntry entries (one per fetch attempt plus
-    one final verdict per URL). ok is True for
-    2xx/3xx status codes. block is
-    the kind of bot-protection block detected ('cloudflare' or 'akamai'),
-    or None. sitemap is None here; it is filled in by
-    verify_blocked_with_sitemaps for blocked links.
+        tuple[list[RecheckResult], list[RecheckLogEntry], RecheckStats]:
+        results, log, tallies. Requests that fail with the Chrome
+        fingerprint are retried once with a Safari fingerprint (some
+        sites, e.g. edn.com, reset connections for Chrome but answer
+        Safari). sitemap is None on results; verify_blocked_with_sitemaps
+        fills it in for blocked links.
     """
-    lines = []
-
     if primp is None:
-        lines.append('### Rechecked links (primp)')
-        lines.append('')
-        lines.append('primp not available — skipped.')
-        lines.append('')
-        return lines, [], []
+        return [], [], RecheckStats()
 
     results = []
     log = []
-    ok_count = 0
-    fail_count = 0
-    cloudflare_count = 0
-    akamai_count = 0
+    stats = RecheckStats()
 
     client = LazyClient(impersonate="chrome", follow_redirects=True)
     # URLs matching the insecure_ssl patterns have a broken TLS chain
@@ -970,24 +963,41 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             ))
         results.append(result)
         if result.block == 'cloudflare':
-            cloudflare_count += 1
+            stats.cloudflare += 1
         elif result.block == 'akamai':
-            akamai_count += 1
+            stats.akamai += 1
         elif result.ok:
-            ok_count += 1
+            stats.ok += 1
         else:
-            fail_count += 1
+            stats.fail += 1
+
+    return results, log, stats
+
+
+def format_recheck_lines(results, stats, primp_available=True):
+    """Build the summary lines for a recheck pass.
+
+    Returns:
+        list[str]: markdown table plus one bullet per URL.
+    """
+    lines = []
+    if not primp_available:
+        lines.append('### Rechecked links (primp)')
+        lines.append('')
+        lines.append('primp not available â skipped.')
+        lines.append('')
+        return lines
 
     lines.append('### Rechecked links (primp, browser impersonation)')
     lines.append('')
     lines.append('| Status | Count |')
     lines.append('|--------|-------|')
-    lines.append(f'| ✅ OK   | {ok_count:>5} |')
-    lines.append(f'| ❌ Fail | {fail_count:>5} |')
-    if cloudflare_count:
-        lines.append(f'| 🛡️ Cloudflare | {cloudflare_count:>5} |')
-    if akamai_count:
-        lines.append(f'| 🛡️ Akamai | {akamai_count:>5} |')
+    lines.append(f'| ✅ OK   | {stats.ok:>5} |')
+    lines.append(f'| ❌ Fail | {stats.fail:>5} |')
+    if stats.cloudflare:
+        lines.append(f'| 🛡️ Cloudflare | {stats.cloudflare:>5} |')
+    if stats.akamai:
+        lines.append(f'| 🛡️ Akamai | {stats.akamai:>5} |')
     lines.append('')
 
     for r in results:
@@ -1003,7 +1013,7 @@ def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
             lines.append(f'- ❌ (exception) {r.url}')
 
     lines.append('')
-    return lines, results, log
+    return lines
 
 
 class _SitemapFetcher:
@@ -1778,7 +1788,7 @@ def run_recheck(rows, config, state, recheck_rate):
                         if _is_error(r) and r.base_url}
     if not urls_to_recheck:
         return [], []
-    _, results, log = recheck_urls(
+    results, log, _stats = recheck_urls(
         sorted(urls_to_recheck),
         rate=recheck_rate,
         insecure_ssl=config.insecure_ssl)
