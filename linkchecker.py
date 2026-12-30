@@ -113,6 +113,13 @@ def _report_unexpected(e, context):
 def setup_ca_bundle(base_dir):
     """Point requests/urllib3 at a CA bundle extended with extra intermediates.
 
+    Args:
+        base_dir (str): Repo root.
+
+    Returns:
+        str or None: the combined bundle path, or None when no extra
+        intermediates file exists or setup fails.
+
     Some hosts (e.g. web.ece.ucsb.edu) send only their leaf certificate
     and omit the intermediate, so verification fails against a standard
     CA bundle. certs/extra-intermediates.pem holds the missing
@@ -171,8 +178,12 @@ class CollectorLogger(_Logger):
 def probe_server(port=DEFAULT_SERVER_PORT, timeout=2):
     """Check whether a Hugo dev server is reachable on localhost.
 
-    Returns the server URL (e.g. 'http://localhost:1313/') if reachable,
-    None otherwise.
+    Args:
+        port (int): Port to probe.
+        timeout (float): HEAD request timeout in seconds.
+
+    Returns:
+        str or None: the server URL if reachable, else None.
     """
     url = f'http://localhost:{port}/'
     try:
@@ -309,7 +320,18 @@ def _externlinks_from_patterns(patterns):
 
 def run_linkchecker(public_dir, ignore_entries, entry_url=None, base_url=None,
                     ca_bundle=None):
-    """Run LinkChecker via its Python API, return list of url_data objects.
+    """Run LinkChecker via its Python API.
+
+    Args:
+        public_dir (str): Built site directory.
+        ignore_entries (list[dict]): externlinks dicts to skip.
+        entry_url (str, optional): Crawl start (server URL or file path).
+        base_url (str, optional): When given, switches to server mode.
+        ca_bundle (str, optional): PEM file for TLS verification.
+
+    Returns:
+        tuple[list[UrlData], list[float]]: the url_data objects and a
+        parallel list of fetch timestamps.
 
     Uses a custom CollectorLogger that collects url_data objects directly,
     eliminating the need for CSV files and text output parsing.
@@ -366,7 +388,17 @@ def _is_ignored(ud):
 
 
 def count_status(rows, cached_urls=None, cache=None, recovered=None):
-    """Count total, errors, redirects, filtered, ignored, warnings, cached.
+    """Count result categories over the LinkChecker rows.
+
+    Args:
+        rows (list[UrlData]): url_data objects from run_linkchecker.
+        cached_urls (set[str], optional): URLs skipped via the cache.
+        cache (dict, optional): Full cache dict (for cached-redirect detection).
+        recovered (set[str], optional): Error URLs cleared by the primp recheck.
+
+    Returns:
+        dict: stats with keys total, ok, redirects, filtered, ignored,
+        warnings, errors, cached, cached_redirects.
 
     Cached URLs appear as 'filtered' in the results (they were added to the
     ignore list). The cached_urls set lets us separate them from links
@@ -412,10 +444,14 @@ def count_status(rows, cached_urls=None, cache=None, recovered=None):
 
 
 def extract_errors(rows, recovered=None):
-    """Extract error URLs from url_data objects.
+    """Extract error URLs from url_data objects as formatted strings.
 
-    URLs in the `recovered` set (error URLs cleared by the primp
-    recheck, see print_summary) are excluded.
+    Args:
+        rows (list[UrlData]): url_data objects.
+        recovered (set[str], optional): Error URLs cleared by the primp recheck (excluded).
+
+    Returns:
+        list[str]: 'URL: ...' strings with the result.
     """
     recovered = recovered or set()
     errors = []
@@ -432,7 +468,11 @@ def extract_errors(rows, recovered=None):
 
 
 def extract_warnings(rows):
-    """Extract warning URLs from url_data objects (excluding redirects)."""
+    """Extract warning URLs from url_data objects (excluding redirects).
+
+    Returns:
+        list[str]: 'URL: ...' strings with the warning messages.
+    """
     warnings = []
     for r in rows:
         if _is_warning(r):
@@ -487,7 +527,11 @@ def extract_redirects(rows):
 
 
 def extract_ignored_urls(rows, silent_patterns, cached_urls=None):
-    """Return ignored/filtered URLs, filtered by silent-ignore patterns.
+    """Return ignored/filtered URLs, minus silent-ignore patterns and
+    cached URLs.
+
+    Returns:
+        list[str]: sorted URL strings.
 
     Cached URLs (skipped via the cache) are excluded — they are not
     manually ignored and don't need checking.
@@ -516,7 +560,12 @@ def is_external_url(url):
 
 
 def load_cache(path):
-    """Load the external-link cache. Returns a dict (URL -> entry) or empty dict."""
+    """Load the external-link cache from a JSON file.
+
+    Returns:
+        dict[str, CacheEntry | SitemapSetEntry]: the cache, or an empty
+        dict when missing or unreadable.
+    """
     if not path or not os.path.isfile(path):
         return {}
     try:
@@ -611,7 +660,10 @@ def update_cache(cache, rows, now, ttl_range=DEFAULT_CACHE_TTL_RANGE,
 
 
 def prune_cache(cache, max_age_days=CACHE_MAX_AGE_DAYS):
-    """Remove entries older than max_age_days to prevent unbounded growth."""
+    """Remove entries older than max_age_days.
+
+    Returns:
+        dict: the pruned cache."""
     cutoff = datetime.now() - timedelta(days=max_age_days)
     pruned = {}
     for url, entry in cache.items():
@@ -625,7 +677,10 @@ def prune_cache(cache, max_age_days=CACHE_MAX_AGE_DAYS):
 
 
 def build_cache_entries(urls):
-    """Build externlinks entries for cached URLs (exact match)."""
+    """Build externlinks dicts matching each URL exactly.
+
+    Returns:
+        list[dict]: externlinks dicts."""
     return [
         {'pattern': re.compile(f'^{re.escape(url)}$'), 'negate': False, 'strict': 1}
         for url in sorted(urls)
@@ -740,11 +795,23 @@ class LazyClient:
         self._client = None
 
     def get(self):
+        """Return the underlying primp.Client, building it on first call.
+
+        Returns:
+            primp.Client: the built client."""
         if self._client is None:
             self._client = primp.Client(**self._client_kwargs)
         return self._client
 
     def fetch(self, url, timeout=30):
+        """GET url through the lazily built client.
+
+        Args:
+            url (str): URL to fetch.
+            timeout (float): Timeout in seconds.
+
+        Returns:
+            The primp response object."""
         return self.get().get(url, timeout=timeout)
 
 
@@ -828,6 +895,15 @@ def _recheck_one(url, primary_client, retry_client, log):
 
 def recheck_urls(urls, rate=DEFAULT_RECHECK_RATE, insecure_ssl=()):
     """Recheck URLs using primp with browser impersonation.
+
+    Args:
+        urls (list[str]): URLs to recheck.
+        rate (float): Requests per second (0 for no limit).
+        insecure_ssl (list[re.Pattern]): Regex patterns rechecked with TLS verification off.
+
+    Returns:
+        tuple[list[str], list[RecheckResult], list[RecheckLogEntry]]:
+        summary lines, results, log.
 
     Requests are paced at `rate` per second to avoid tripping bot
     protection. Requests that fail with the Chrome fingerprint are
@@ -942,9 +1018,8 @@ class _SitemapFetcher:
     def get(self, url):
         """Paced GET with in-run memoization.
 
-        Returns the decoded text (gunzipped when needed), or None on any
-        failure.
-        """
+        Returns:
+            str or None: the decoded text (gunzipped when needed), or None on failure."""
         if url in self.memo:
             return self.memo[url]
         if self.count and self.delay:
@@ -978,7 +1053,11 @@ def _normalize_sitemap_url(url):
 
 
 def _parse_sitemap_locs(xml_text):
-    """Parse a sitemap XML document. Returns (loc values, is_index)."""
+    """Parse a sitemap XML document.
+
+    Returns:
+        tuple[list[str], bool]: (loc values, is_index); is_index is True
+        for a <sitemapindex> document."""
     is_index = '<sitemapindex' in xml_text
     locs = re.findall(r'<loc>([^<]+)</loc>', xml_text)
     return locs, is_index
@@ -988,8 +1067,13 @@ def _resolve_sitemap_set(fetcher, host):
     """Resolve a host's sitemap set: robots.txt -> declared sitemaps ->
     child sitemaps (when the declared sitemap is an index).
 
-    Returns the list of sitemap URLs to fetch, or None when the host
-    declares no reachable sitemap.
+    Args:
+        fetcher (_SitemapFetcher): Fetcher to use.
+        host (str): Hostname to resolve.
+
+    Returns:
+        list[str] or None: sitemap URLs to fetch, or None when the host
+        declares no reachable sitemap.
     """
     robots = fetcher.get(f'https://{host}/robots.txt')
     if robots is None:
@@ -1042,6 +1126,16 @@ def _collect_listed_urls(fetcher, sitemap_urls, wanted):
 def verify_blocked_with_sitemaps(recheck_results, cache, config,
                                  rate=DEFAULT_RECHECK_RATE):
     """Verify bot-blocked links against their host's current sitemap.
+
+    Args:
+        recheck_results (list[RecheckResult]): Recheck results.
+        cache (dict): Cache dict, mutated with per-host SitemapSetEntry values.
+        config (CheckerConfig): TTL bands.
+        rate (float): Sitemap fetch rate in requests per second.
+
+    Returns:
+        list[RecheckResult]: new results with the sitemap field filled in
+        for blocked links.
 
     For each host with bot-blocked URLs, the sitemap set is resolved
     (robots.txt -> sitemap index -> child sitemaps) and cached per host
@@ -1118,7 +1212,15 @@ FAILURE_LOG_FILE = 'linkchecker-failures.log'
 
 
 def write_failure_report(rows, path, timeout=20):
-    """Write a diagnostics report for failing URLs.
+    """Write a diagnostics report for failing URLs to path.
+
+    Args:
+        rows (list[UrlData]): url_data objects.
+        path (str): Report file path.
+        timeout (float): Per-URL diagnostic GET timeout in seconds.
+
+    Returns:
+        int: number of failing URLs written.
 
     For each error, records the LinkChecker result and warnings plus a
     fresh diagnostic GET (status line, response headers, body snippet)
@@ -1163,7 +1265,16 @@ CHECK_LOG_FILE = 'linkchecker-report.log'
 
 
 def write_check_report(rows, path, times=None, recheck_log=None):
-    """Write a full check report: every URL with its fetch timestamp.
+    """Write a full check report to path: every URL with its fetch timestamp.
+
+    Args:
+        rows (list[UrlData]): url_data objects.
+        path (str): Report file path.
+        times (list[float], optional): Parallel timestamp list from run_linkchecker.
+        recheck_log (list[RecheckLogEntry], optional): Recheck log from recheck_urls.
+
+    Returns:
+        int: number of rows written.
 
     Includes successful, redirected, filtered and failed URLs, plus the
     primp rechecks with their own timestamps. Uploaded as a CI artifact.
@@ -1441,6 +1552,13 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
 
 
 def parse_args(argv=None):
+    """Parse command-line arguments.
+
+    Args:
+        argv (list, optional): Argument list (defaults to sys.argv).
+
+    Returns:
+        argparse.Namespace: parsed arguments."""
     parser = argparse.ArgumentParser(description='Run LinkChecker and produce a summary.')
     parser.add_argument('--ignored', metavar='FILE', help='Write ignored URLs to this file')
     parser.add_argument('--ci', action='store_true', help='CI mode (use GITHUB_WORKSPACE)')
@@ -1464,7 +1582,12 @@ def parse_args(argv=None):
 
 
 def resolve_paths(args):
-    """Determine base_dir, public_dir and config_path from the args/env."""
+    """Determine (base_dir, public_dir, config_path) from args/env.
+
+    Exits if the config file is missing.
+
+    Returns:
+        tuple[str, str, str]: (base_dir, public_dir, config_path)."""
     if args.ci or os.environ.get('GITHUB_WORKSPACE'):
         base_dir = os.environ['GITHUB_WORKSPACE']
     else:
@@ -1529,7 +1652,10 @@ class CacheState:
 
 
 def prepare_cache(args, base_dir, config):
-    """Build the externlinks ignore entries and load the URL cache."""
+    """Build the externlinks ignore entries and load the URL cache.
+
+    Returns:
+        CacheState: (ignore_entries, cache, cache_path, fresh_cached)."""
     ignore_entries = _externlinks_from_patterns(config.ignore + config.recheck)
     if args.no_cache:
         return CacheState(ignore_entries=ignore_entries, cache={},
@@ -1578,6 +1704,15 @@ def resolve_server(args, public_dir):
 def run_recheck(rows, config, state, recheck_rate):
     """Recheck filtered/errored URLs with primp (browser impersonation).
 
+    Args:
+        rows (list[UrlData]): url_data objects from the main run.
+        config (CheckerConfig): Parsed config.
+        state (CacheState): Cache and fresh_cached set.
+        recheck_rate (float): Requests per second.
+
+    Returns:
+        tuple[list[RecheckResult], list[RecheckLogEntry]]: results, log.
+
     Error URLs are rechecked regardless of patterns so that
     Cloudflare-protected targets are detected and cached instead of
     failing CI until a pattern is added by hand. Returns (results, log).
@@ -1606,7 +1741,15 @@ def run_recheck(rows, config, state, recheck_rate):
 def write_outputs(args, rows, row_times, recheck_results, recheck_log,
                   config, state):
     """Print the summary (stdout + GITHUB_STEP_SUMMARY in CI) and write
-    the failure/check reports and the --ignored file. Returns stats."""
+    the failure/check reports and the --ignored file.
+
+    Args:
+        row_times (list[float]): Parallel timestamp list from run_linkchecker.
+        recheck_log (list[RecheckLogEntry]): Recheck log from run_recheck.
+        state (CacheState): Cache state.
+
+    Returns:
+        dict: the stats from print_summary."""
     step_summary = os.environ.get('GITHUB_STEP_SUMMARY')
     public_ip = fetch_public_ip() if args.ci else None
     if public_ip:
@@ -1653,7 +1796,11 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
 
 
 def update_and_save_cache(state, rows, recheck_results, config, n_cached):
-    """Fold this run's results into the cache, prune and save it."""
+    """Fold this run's results into state.cache, prune and save it.
+
+    Args:
+        state (CacheState): cache_path selects whether saving happens.
+        n_cached (int): stats['cached'], for the log line."""
     if state.cache_path is None:
         return
     now = datetime.now()
