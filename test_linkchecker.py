@@ -198,13 +198,15 @@ def collect2(s=''):
 
 
 cache = {
-    'https://cf-old.example/': {'result': '403', 'cloudflare': True,
-                                'cached_at': datetime.now().isoformat()},
-    'https://akamai-old.example/': {'result': '403', 'akamai': True,
-                                    'cached_at': datetime.now().isoformat()},
-    'https://sv-old.example/': {'result': '403', 'akamai': True,
-                                'sitemap_verified': True,
-                                'cached_at': datetime.now().isoformat()},
+    'https://cf-old.example/': lc.CacheEntry(
+        result='403', cloudflare=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
+    'https://akamai-old.example/': lc.CacheEntry(
+        result='403', akamai=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
+    'https://sv-old.example/': lc.CacheEntry(
+        result='403', akamai=True, sitemap_verified=True,
+        cached_at=datetime.now().isoformat(), ttl_hours=24),
 }
 lc.print_summary([], [], out=collect2, cache=cache,
                  cached_urls=set(cache))
@@ -369,10 +371,10 @@ check('sitemap None for ok link', by_url['https://ok.example/'].sitemap is None)
 check('sitemap None for host without sitemap',
       by_url['https://nositemap.example/x'].sitemap is None)
 check('sitemap set cached per host',
-      vcache.get(f'__sitemaps__{HOST}', {}).get('children')
+      vcache[f'__sitemaps__{HOST}'].children
       == [f'https://{HOST}/sitemap_a.xml', f'https://{HOST}/sitemap_b.xml'])
 check('cached sitemap set has success ttl',
-      7 * 24 <= vcache[f'__sitemaps__{HOST}']['ttl_hours'] <= 14 * 24)
+      7 * 24 <= vcache[f'__sitemaps__{HOST}'].ttl_hours <= 14 * 24)
 n_calls_first = len(SitemapFakeClient.calls)
 
 # second cycle: cached sitemap set must skip robots.txt and the index
@@ -432,13 +434,13 @@ check('over-cap child sitemap is skipped (miss, never fails)',
 cache5 = {}
 now = datetime.now()
 lc.update_cache(cache5, [ud(f'https://site{i}.com/') for i in range(100)], now)
-ttls = [e['ttl_hours'] for e in cache5.values()]
+ttls = [e.ttl_hours for e in cache5.values()]
 check('success ttls within [7,14] days', all(7 * 24 <= t <= 14 * 24 for t in ttls))
-check('bot_cache_ttl_range from config', cfg['bot_cache_ttl_range'] == (30 * 24, 45 * 24))
+check('bot_cache_ttl_range from config', cfg.bot_cache_ttl_range == (30 * 24, 45 * 24))
 
 # --- config: the edn.com link stays checked (recheck, not ignore) ---
-ignore_patterns = [p.pattern for p in cfg['ignore']]
-recheck_patterns = [p.pattern for p in cfg['recheck']]
+ignore_patterns = [p.pattern for p in cfg.ignore]
+recheck_patterns = [p.pattern for p in cfg.recheck]
 check('edn.com stays checked (recheck, not ignore)',
       r'^https://www\.edn\.com$' in recheck_patterns
       and r'^https://www\.edn\.com$' not in ignore_patterns)
@@ -452,17 +454,17 @@ cache6 = {}
 lc.update_cache(cache6, [rate_limited_ud], now)
 entry = cache6.get(rate_limited_ud.base_url)
 check('rate-limited url is cached', entry is not None)
-check('rate-limited entry flagged', bool(entry and entry.get('rate_limited')))
+check('rate-limited entry flagged', bool(entry and entry.rate_limited))
 check('rate-limited ttl is 7 days',
-      bool(entry) and entry['ttl_hours'] == 7 * 24)
+      bool(entry) and entry.ttl_hours == 7 * 24)
 check('rate-limited result stored',
-      bool(entry) and entry['result'] == '429 Too Many Requests')
+      bool(entry) and entry.result == '429 Too Many Requests')
 
 # fresh within the TTL, expired after it
 fresh = lc.get_fresh_cached_urls(cache6, ttl_hours=24)
 check('rate-limited entry fresh after 1 day',
       rate_limited_ud.base_url in fresh)
-cache6[rate_limited_ud.base_url]['cached_at'] = (
+cache6[rate_limited_ud.base_url].cached_at = (
     now - timedelta(hours=7 * 24 + 1)).isoformat()
 fresh = lc.get_fresh_cached_urls(cache6, ttl_hours=24)
 check('rate-limited entry expired after 7 days',
@@ -483,18 +485,18 @@ check('rate-limited kept alongside pops',
 
 # config: rate_limit_cache_ttl_hours parsed, overridable, validated
 check('rate_limit_cache_ttl_hours from config',
-      cfg['rate_limit_cache_ttl_hours'] == 168)
+      cfg.rate_limit_cache_ttl_hours == 168)
 import tempfile
 with tempfile.NamedTemporaryFile('w', suffix='.yaml', delete=False) as f:
     f.write('rate_limit_cache_ttl_hours: 336\n')
     bad_cfg_path = f.name
 try:
     check('rate_limit_cache_ttl_hours override',
-          lc.load_config(bad_cfg_path)['rate_limit_cache_ttl_hours'] == 336)
+          lc.load_config(bad_cfg_path).rate_limit_cache_ttl_hours == 336)
     with open(bad_cfg_path, 'w') as f:
         f.write('rate_limit_cache_ttl_hours: oops\n')
     check('invalid rate_limit_cache_ttl_hours falls back to default',
-          lc.load_config(bad_cfg_path)['rate_limit_cache_ttl_hours'] == 168)
+          lc.load_config(bad_cfg_path).rate_limit_cache_ttl_hours == 168)
 finally:
     os.unlink(bad_cfg_path)
 
@@ -507,12 +509,12 @@ def collect4(s=''):
 
 
 rl_cache = {
-    rate_limited_ud.base_url: {
-        'result': '429 Too Many Requests',
-        'rate_limited': True,
-        'cached_at': datetime.now().isoformat(),
-        'ttl_hours': 168,
-    },
+    rate_limited_ud.base_url: lc.CacheEntry(
+        result='429 Too Many Requests',
+        rate_limited=True,
+        cached_at=datetime.now().isoformat(),
+        ttl_hours=168,
+    ),
 }
 lc.print_summary([], [], out=collect4, cache=rl_cache,
                  cached_urls=set(rl_cache))

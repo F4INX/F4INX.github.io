@@ -40,7 +40,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from html import unescape
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -258,14 +258,10 @@ def _parse_patterns(vars, section):
 def load_config(path):
     """Load link checker configuration from a YAML file.
 
-    Returns a dict with keys 'ignore', 'recheck', 'silent', each a list
-    of compiled regex patterns, 'recheck_rate', the primp recheck rate
-    in requests per second, 'cache_ttl_range' / 'bot_cache_ttl_range',
-    the cache TTL ranges in hours for successful and bot-blocked links,
-    and 'rate_limit_cache_ttl_hours', the fixed cache TTL in hours for
-    rate-limited links.
+    Returns a CheckerConfig with the pattern lists ('ignore',
+    'recheck', 'silent', 'insecure_ssl') and the scalar settings.
     """
-    result = {}
+    result = CheckerConfig()
     data = {}
     if path and os.path.isfile(path):
         with open(path, encoding='utf-8') as f:
@@ -290,7 +286,7 @@ def load_config(path):
 def update_config(args, config):
     """Apply command-line overrides to the loaded config."""
     if args.recheck_rate is not None:
-        config['recheck_rate'] = args.recheck_rate
+        config.recheck_rate = args.recheck_rate
     return config
 
 
@@ -390,7 +386,8 @@ def count_status(rows, cached_urls=None, cache=None, recovered=None):
                 cached += 1
                 if cache:
                     key = r.base_url if r.base_url in cache else r.url
-                    if key in cache and 'final_url' in cache[key]:
+                    if key in cache and isinstance(cache[key], CacheEntry) \
+                            and cache[key].final_url is not None:
                         cached_redirects += 1
             else:
                 filtered += 1
@@ -456,9 +453,9 @@ def renormalize_cache(cache):
     normalization fix.
     """
     for url, entry in cache.items():
-        final = entry.get('final_url')
-        if final and normalize_url(url) == normalize_url(final):
-            del entry['final_url']
+        if isinstance(entry, CacheEntry) and entry.final_url \
+                and normalize_url(url) == normalize_url(entry.final_url):
+            entry.final_url = None
     return cache
 
 
@@ -518,7 +515,11 @@ def load_cache(path):
             data = json.load(f)
         if not isinstance(data, dict):
             return {}
-        return data
+        return {
+            k: (SitemapSetEntry(**v)
+                if k.startswith(SITEMAP_CACHE_PREFIX) else CacheEntry(**v))
+            for k, v in data.items()
+        }
     except (json.JSONDecodeError, OSError) as e:
         print(f'Warning: could not read cache {path}: {e}', file=sys.stderr)
         return {}
@@ -528,7 +529,8 @@ def save_cache(path, cache):
     """Write the cache to disk as JSON."""
     try:
         with open(path, 'w', encoding='utf-8') as f:
-            json.dump(cache, f, indent=2, sort_keys=True)
+            json.dump({k: asdict(v) for k, v in cache.items()}, f,
+                      indent=2, sort_keys=True)
     except OSError as e:
         print(f'Warning: could not write cache {path}: {e}', file=sys.stderr)
 
@@ -546,11 +548,10 @@ def get_fresh_cached_urls(cache, ttl_hours):
     fresh = set()
     for url, entry in cache.items():
         try:
-            cached_at = datetime.fromisoformat(entry['cached_at'])
-        except (KeyError, ValueError, TypeError):
+            cached_at = datetime.fromisoformat(entry.cached_at)
+        except (ValueError, TypeError):
             continue
-        entry_ttl = entry.get('ttl_hours', ttl_hours)
-        cutoff = now - timedelta(hours=entry_ttl)
+        cutoff = now - timedelta(hours=entry.ttl_hours or ttl_hours)
         if cached_at > cutoff:
             fresh.add(url)
     return fresh
@@ -579,24 +580,24 @@ def update_cache(cache, rows, now, ttl_range=DEFAULT_CACHE_TTL_RANGE,
         if ud.result in ('filtered', 'ignored'):
             continue
         if _is_rate_limited(ud):
-            cache[url] = {
-                'result': ud.result,
-                'cached_at': now.isoformat(),
-                'rate_limited': True,
-                'ttl_hours': rate_limit_ttl_hours,
-            }
+            cache[url] = CacheEntry(
+                result=ud.result,
+                cached_at=now.isoformat(),
+                ttl_hours=rate_limit_ttl_hours,
+                rate_limited=True,
+            )
         elif _is_error(ud) or _is_warning(ud):
             cache.pop(url, None)
         else:
-            entry = {
-                'result': ud.result,
-                'cached_at': now.isoformat(),
-                'ttl_hours': random.uniform(*ttl_range),
-            }
             real = ud.url
-            if real and real != url and normalize_url(url) != normalize_url(real):
-                entry['final_url'] = real
-            cache[url] = entry
+            cache[url] = CacheEntry(
+                result=ud.result,
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*ttl_range),
+                final_url=(real if real and real != url
+                           and normalize_url(url) != normalize_url(real)
+                           else None),
+            )
     return cache
 
 
@@ -606,8 +607,8 @@ def prune_cache(cache, max_age_days=CACHE_MAX_AGE_DAYS):
     pruned = {}
     for url, entry in cache.items():
         try:
-            cached_at = datetime.fromisoformat(entry['cached_at'])
-        except (KeyError, ValueError, TypeError):
+            cached_at = datetime.fromisoformat(entry.cached_at)
+        except (ValueError, TypeError):
             continue
         if cached_at > cutoff:
             pruned[url] = entry
@@ -1064,20 +1065,20 @@ def verify_blocked_with_sitemaps(recheck_results, cache, config,
         entry = cache.get(_sitemap_cache_key(host))
         if entry:
             try:
-                cached_at = datetime.fromisoformat(entry['cached_at'])
-                ttl = entry.get('ttl_hours', config['cache_ttl_range'][0])
+                cached_at = datetime.fromisoformat(entry.cached_at)
+                ttl = entry.ttl_hours or config.cache_ttl_range[0]
                 if cached_at > now - timedelta(hours=ttl):
-                    sitemaps = entry.get('children')
-            except (KeyError, ValueError, TypeError):
+                    sitemaps = entry.children
+            except (ValueError, TypeError, AttributeError):
                 sitemaps = None
         if sitemaps is None:
             sitemaps = _resolve_sitemap_set(fetcher, host)
             if sitemaps:
-                cache[_sitemap_cache_key(host)] = {
-                    'children': sitemaps,
-                    'cached_at': now.isoformat(),
-                    'ttl_hours': random.uniform(*config['cache_ttl_range']),
-                }
+                cache[_sitemap_cache_key(host)] = SitemapSetEntry(
+                    children=sitemaps,
+                    cached_at=now.isoformat(),
+                    ttl_hours=random.uniform(*config.cache_ttl_range),
+                )
         if not sitemaps:
             continue
         listed = _collect_listed_urls(fetcher, sitemaps, urls)
@@ -1233,16 +1234,15 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
         for url, entry in cache.items():
             if url not in cached_urls:
                 continue
-            if entry.get('sitemap_verified'):
-                cached_sitemap.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('cloudflare'):
-                cached_cloudflare.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('akamai'):
-                cached_akamai.append(
-                    (url, int(entry.get('result', 0))))
-            elif entry.get('rate_limited'):
+            if not isinstance(entry, CacheEntry):
+                continue
+            if entry.sitemap_verified:
+                cached_sitemap.append((url, int(entry.result)))
+            elif entry.cloudflare:
+                cached_cloudflare.append((url, int(entry.result)))
+            elif entry.akamai:
+                cached_akamai.append((url, int(entry.result)))
+            elif entry.rate_limited:
                 cached_rate_limited.append(url)
     cached_cloudflare.sort()
     cached_akamai.sort()
@@ -1324,8 +1324,9 @@ def print_summary(rows, silent_patterns, out=print, cached_urls=None,
     cached_redirects = []
     if cache and cached_urls:
         for url, entry in cache.items():
-            if url in cached_urls and 'final_url' in entry:
-                cached_redirects.append((url, entry['final_url']))
+            if (url in cached_urls and isinstance(entry, CacheEntry)
+                    and entry.final_url is not None):
+                cached_redirects.append((url, entry.final_url))
     if cached_redirects:
         cached_redirects.sort()
         out('### Cached redirects (from cache)')
@@ -1468,6 +1469,48 @@ def resolve_paths(args):
 
 
 @dataclass
+class CheckerConfig:
+    """Parsed linkchecker-config.yaml (see load_config)."""
+    ignore: list = field(default_factory=list)
+    recheck: list = field(default_factory=list)
+    silent: list = field(default_factory=list)
+    insecure_ssl: list = field(default_factory=list)
+    recheck_rate: float = DEFAULT_RECHECK_RATE
+    rate_limit_cache_ttl_hours: float = DEFAULT_RATE_LIMIT_CACHE_TTL_HOURS
+    rate_limit_recheck_ttl_hours: float = DEFAULT_RATE_LIMIT_RECHECK_TTL_HOURS
+    cache_ttl_range: tuple = DEFAULT_CACHE_TTL_RANGE
+    bot_cache_ttl_range: tuple = DEFAULT_BOT_CACHE_TTL_RANGE
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def __setitem__(self, key, value):
+        setattr(self, key, value)
+
+
+@dataclass
+class CacheEntry:
+    """One cached external-link check result. Serialized to JSON as a
+    plain dict (see load_cache/save_cache)."""
+    result: str
+    cached_at: str
+    ttl_hours: float
+    final_url: Optional[str] = None
+    rate_limited: bool = False
+    cloudflare: bool = False
+    akamai: bool = False
+    sitemap_verified: bool = False
+
+
+@dataclass
+class SitemapSetEntry:
+    """Cached sitemap set for one host, under a reserved cache key."""
+    children: list
+    cached_at: str
+    ttl_hours: float
+
+
+@dataclass
 class CacheState:
     """Cache-related state threaded through main()."""
     ignore_entries: list
@@ -1478,7 +1521,7 @@ class CacheState:
 
 def prepare_cache(args, base_dir, config):
     """Build the externlinks ignore entries and load the URL cache."""
-    ignore_entries = _externlinks_from_patterns(config['ignore'] + config['recheck'])
+    ignore_entries = _externlinks_from_patterns(config.ignore + config.recheck)
     if args.no_cache:
         return CacheState(ignore_entries=ignore_entries, cache={},
                           cache_path=None, fresh_cached=set())
@@ -1530,12 +1573,12 @@ def run_recheck(rows, config, state, recheck_rate):
     Cloudflare-protected targets are detected and cached instead of
     failing CI until a pattern is added by hand. Returns (results, log).
     """
-    if not config['recheck']:
+    if not config.recheck:
         return [], []
-    filtered_urls = extract_ignored_urls(rows, config['silent'],
+    filtered_urls = extract_ignored_urls(rows, config.silent,
                                         cached_urls=state.fresh_cached)
     urls_to_recheck = {u for u in filtered_urls
-                       if any(p.search(u) for p in config['recheck'])}
+                       if any(p.search(u) for p in config.recheck)}
     urls_to_recheck |= {r.base_url for r in rows
                         if _is_error(r) and r.base_url}
     if not urls_to_recheck:
@@ -1543,7 +1586,7 @@ def run_recheck(rows, config, state, recheck_rate):
     _, results, log = recheck_urls(
         sorted(urls_to_recheck),
         rate=recheck_rate,
-        insecure_ssl=config['insecure_ssl'])
+        insecure_ssl=config.insecure_ssl)
     # Verify bot-blocked links against their host's current
     # sitemap (see link-checker-fallback.md).
     results = verify_blocked_with_sitemaps(results, state.cache, config,
@@ -1567,13 +1610,13 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
             def out(s=''):
                 print(s, file=sys.stdout)
                 print(s, file=f)
-            stats = print_summary(rows, config['silent'], out=out,
+            stats = print_summary(rows, config.silent, out=out,
                                   cached_urls=state.fresh_cached,
                                   public_ip=public_ip,
                                   recheck_results=recheck_results,
                                   cache=state.cache)
     else:
-        stats = print_summary(rows, config['silent'],
+        stats = print_summary(rows, config.silent,
                               cached_urls=state.fresh_cached,
                               public_ip=public_ip,
                               recheck_results=recheck_results,
@@ -1590,7 +1633,7 @@ def write_outputs(args, rows, row_times, recheck_results, recheck_log,
     print(f'Check report: {n_rows} URL(s) written to {check_log}')
 
     if args.ignored:
-        urls = extract_ignored_urls(rows, config['silent'],
+        urls = extract_ignored_urls(rows, config.silent,
                                     cached_urls=state.fresh_cached)
         with open(args.ignored, 'w') as f:
             for url in urls:
@@ -1605,41 +1648,41 @@ def update_and_save_cache(state, rows, recheck_results, config, n_cached):
     if state.cache_path is None:
         return
     now = datetime.now()
-    update_cache(state.cache, rows, now, ttl_range=config['cache_ttl_range'],
-                 rate_limit_ttl_hours=config['rate_limit_cache_ttl_hours'])
+    update_cache(state.cache, rows, now, ttl_range=config.cache_ttl_range,
+                 rate_limit_ttl_hours=config.rate_limit_cache_ttl_hours)
     # Add successfully rechecked URLs to the cache
     for r in recheck_results:
         if r.ok:
-            state.cache[r.url] = {
-                'result': str(r.status),
-                'cached_at': now.isoformat(),
-                'ttl_hours': random.uniform(*config['cache_ttl_range']),
-            }
+            state.cache[r.url] = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*config.cache_ttl_range),
+            )
         elif r.block:
-            entry = {
-                'result': str(r.status),
-                'cached_at': now.isoformat(),
-                r.block: True,
-                'ttl_hours': random.uniform(*config['bot_cache_ttl_range']),
-            }
+            entry = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=random.uniform(*config.bot_cache_ttl_range),
+                **{r.block: True},
+            )
             if r.sitemap:
                 # Listed in the host's current sitemap: the link is
                 # verified alive, so re-verify on the success cadence.
-                entry['sitemap_verified'] = True
-                entry['ttl_hours'] = random.uniform(
-                    *config['cache_ttl_range'])
+                entry.sitemap_verified = True
+                entry.ttl_hours = random.uniform(
+                    *config.cache_ttl_range)
             state.cache[r.url] = entry
         elif r.status in (429, 503):
             # Transient rate-limit (e.g. web.archive.org throttling the
             # runner IP, x-rl: 0): cache as rate-limited with a short
             # TTL so it is re-verified on a later run instead of
             # failing every run.
-            state.cache[r.url] = {
-                'result': str(r.status),
-                'cached_at': now.isoformat(),
-                'rate_limited': True,
-                'ttl_hours': config['rate_limit_recheck_ttl_hours'],
-            }
+            state.cache[r.url] = CacheEntry(
+                result=str(r.status),
+                cached_at=now.isoformat(),
+                ttl_hours=config.rate_limit_recheck_ttl_hours,
+                rate_limited=True,
+            )
     state.cache = prune_cache(state.cache)
     save_cache(state.cache_path, state.cache)
     checked = len(rows) - n_cached
@@ -1664,7 +1707,7 @@ def main():
         sys.exit(1)
 
     recheck_results, recheck_log = run_recheck(rows, config, state,
-                                                 config['recheck_rate'])
+                                                 config.recheck_rate)
     stats = write_outputs(args, rows, row_times, recheck_results, recheck_log,
                          config, state)
     update_and_save_cache(state, rows, recheck_results, config, stats['cached'])
