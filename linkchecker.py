@@ -287,6 +287,13 @@ def load_config(path):
     return result
 
 
+def update_config(args, config):
+    """Apply command-line overrides to the loaded config."""
+    if args.recheck_rate is not None:
+        config['recheck_rate'] = args.recheck_rate
+    return config
+
+
 def _externlinks_from_patterns(patterns):
     """Convert compiled regex patterns to LinkChecker externlinks entries."""
     return [
@@ -1644,13 +1651,7 @@ def main():
     args = parse_args()
     base_dir, public_dir, config_path = resolve_paths(args)
     ca_bundle = setup_ca_bundle(base_dir)
-    config = load_config(config_path)
-
-    # The recheck rate comes from the config file unless overridden
-    # on the command line.
-    recheck_rate = args.recheck_rate
-    if recheck_rate is None:
-        recheck_rate = config['recheck_rate']
+    config = update_config(args, load_config(config_path))
 
     state = prepare_cache(args, base_dir, config)
     server_url = resolve_server(args, public_dir)
@@ -1663,7 +1664,7 @@ def main():
         sys.exit(1)
 
     recheck_results, recheck_log = run_recheck(rows, config, state,
-                                                 recheck_rate)
+                                                 config['recheck_rate'])
     stats = write_outputs(args, rows, row_times, recheck_results, recheck_log,
                          config, state)
     update_and_save_cache(state, rows, recheck_results, config, stats['cached'])
