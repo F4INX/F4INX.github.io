@@ -2,7 +2,9 @@
 
 <div class="post">
   <h1 class="post-title">{{ .Title }}</h1>
-  <span class="post-date">{{ .Date.Format "Jan 02, 2006" }}</span>
+  {{- if not .Date.IsZero }}
+    <span class="post-date">{{ .Date.Format "Jan 02, 2006" }}</span>
+  {{- end }}
   {{ .Content }}
 </div>
 
@@ -19,7 +21,9 @@
               <h3>
                 <a href="{{ $page.RelPermalink }}">
                   {{ $page.Title }}
-                  <small>{{ $page.Date.Format "Jan 02, 2006" }}</small>
+                  {{- if not $page.Date.IsZero }}
+                    <small>{{ $page.Date.Format "Jan 02, 2006" }}</small>
+                  {{- end }}
                 </a>
               </h3>
             </li>
