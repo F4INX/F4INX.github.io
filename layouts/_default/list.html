@@ -1,6 +1,6 @@
 {{ define "main" }}
 
-<div class="post">
+<article class="post">
   <h1 class="post-title">{{ .Title }}</h1>
   <ul>
     {{- range .Pages -}}
@@ -12,6 +12,6 @@
     </li>
     {{- end -}}
   </ul>
-</div>
+</article>
 
 {{ end }}
