@@ -329,6 +329,24 @@ h4, h5, h6 {
   font-style: italic;
 }
 
+/* Per-article table of contents */
+.toc {
+  margin: 1em 0;
+  padding: .5em 1em;
+  border-left: var(--bar-2) solid var(--fg-color);
+}
+.toc ul {
+  margin: 0;
+  padding-left: 1.2em;
+  list-style: none;
+}
+.toc > ul {
+  padding-left: 0;
+}
+.toc li {
+  margin: .2em 0;
+}
+
 /* Related posts */
 .related {
   padding-top: 2rem;
