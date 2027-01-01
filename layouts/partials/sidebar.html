@@ -45,6 +45,13 @@
     </ul>
   </nav>
 
+  {{- if .Fragments }}
+  <nav class="toc" aria-label="Table of contents">
+    <span class="toc-title">Contents</span>
+    {{ .TableOfContents }}
+  </nav>
+  {{- end }}
+
   <p class="last-not-print">&copy; {{ now.Format "2006" }} {{ .Site.Params.author }}. See <a href="{{ "/misc/licence/" | relURL }}">licence</a>. </p>
 
   <a class="print-only" href="{{ .RelPermalink }}">{{ .Permalink }}</a>

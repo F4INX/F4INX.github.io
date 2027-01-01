@@ -224,6 +224,28 @@ h4, h5, h6 {
   margin-bottom: 0.5rem;
 }
 
+/* Table of contents of the current article, shown in the sidebar */
+.sidebar .toc {
+  margin-top: 1.5rem;
+}
+.sidebar .toc-title {
+  font-size: 1.25rem;
+  font-weight: bold;
+}
+.sidebar .toc ul {
+  margin: 0;
+  padding-left: 1rem;
+  list-style: none;
+}
+.sidebar .toc > nav > ul {
+  padding-left: 0;
+}
+.sidebar .toc li {
+  font-size: 1rem;
+  line-height: normal;
+  margin-bottom: 0.2rem;
+}
+
 /* Space for last already taken into account in .sidebar */
 /* when sidebar is on top in mobile viewing.             */
 /*                                                       */
@@ -327,24 +349,6 @@ h4, h5, h6 {
 /* Introductory note at beginning */
 .begin-note {
   font-style: italic;
-}
-
-/* Per-article table of contents */
-.toc {
-  margin: 1em 0;
-  padding: .5em 1em;
-  border-left: var(--bar-2) solid var(--fg-color);
-}
-.toc ul {
-  margin: 0;
-  padding-left: 1.2em;
-  list-style: none;
-}
-.toc > ul {
-  padding-left: 0;
-}
-.toc li {
-  margin: .2em 0;
 }
 
 /* Related posts */
