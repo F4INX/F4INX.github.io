@@ -269,6 +269,10 @@ h4, h5, h6 {
 }
 /* Roomier TOC spacing on larger screens (root font is 16-20px there) */
 @media (min-width: 48em) {
+  .sidebar .toc nav ul {
+    margin-top: 0.3rem;
+    margin-bottom: 0.5rem;
+  }
   .sidebar .toc nav li {
     margin-bottom: 0.3rem;
   }
