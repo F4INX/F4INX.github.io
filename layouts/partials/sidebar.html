@@ -9,7 +9,7 @@
     <p class="lead">{{ .Site.Params.description }}</p>
   </div>
 
-  {{- if .Fragments }}
+  {{- if and .IsPage .Fragments }}
   <nav class="toc" aria-label="Table of contents">
     <span class="toc-title">Contents</span>
     {{ .TableOfContents }}
