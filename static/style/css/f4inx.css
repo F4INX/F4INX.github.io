@@ -51,6 +51,14 @@ html {
   line-height: 1.5;
   text-align: justify
 }
+/* Smaller root font on phones: the viewport meta now uses
+   initial-scale=1, so 16px renders at true size and looks
+   bigger than the old 0.80 zoom. 13px restores the old look. */
+@media (max-width: 48em) {
+  html {
+    font-size: 13px;
+  }
+}
 @media (min-width: 48em) {
   html {
     font-size: 16px;
