@@ -968,6 +968,13 @@ figure figcaption {
     padding: 0.25rem 0;
   }
 
+  /* TOC entries also match ".sidebar nav > ul > li" above, which would
+     add 0.25rem vertical padding on top of the --toc-gap margin. Zero
+     it here so TOC spacing comes only from its tokens. */
+  .sidebar .toc nav li {
+    padding: 0;
+  }
+
   .collapsible-button {
     font-size: 1rem;
   }
