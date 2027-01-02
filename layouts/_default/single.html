@@ -10,27 +10,27 @@
 
 {{- with .Params.related_posts -}}
   {{- if ge (len .) 1 -}}
-<div class="related">
-  <h2>Related posts</h2>
-  <ul class="related-posts">
-    {{- range first 3 . -}}
-    {{- $related := where site.RegularPages "Title" . -}}
-    {{- if $related -}}
-    {{- $related := index $related 0 -}}
-    <li>
-      <h3>
-        <a href="{{ $related.Permalink | relURL }}">
-          {{ $related.Title }}
-          {{- if not $related.Date.IsZero }}
-            <small>{{ $related.Date.Format "Jan 02, 2006" }}</small>
-          {{- end }}
-        </a>
-      </h3>
-    </li>
-    {{- end -}}
-    {{- end -}}
-  </ul>
-</div>
+    <div class="related">
+      <h2>Related posts</h2>
+      <ul class="related-posts">
+        {{- range first 3 . -}}
+          {{- $related := where site.RegularPages "Title" . -}}
+          {{- if $related -}}
+            {{- $related := index $related 0 -}}
+            <li>
+              <h3>
+                <a href="{{ $related.Permalink | relURL }}">
+                  {{ $related.Title }}
+                  {{- if not $related.Date.IsZero }}
+                    <small>{{ $related.Date.Format "Jan 02, 2006" }}</small>
+                  {{- end }}
+                </a>
+              </h3>
+            </li>
+          {{- end -}}
+        {{- end -}}
+      </ul>
+    </div>
   {{- end -}}
 {{- end -}}
 

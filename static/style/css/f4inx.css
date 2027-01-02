@@ -51,6 +51,14 @@ html {
   line-height: 1.5;
   text-align: justify
 }
+/* Smaller root font on phones: the viewport meta now uses
+   initial-scale=1, so 16px renders at true size and looks
+   bigger than the old 0.80 zoom. 13px restores the old look. */
+@media (max-width: 48em) {
+  html {
+    font-size: 13px;
+  }
+}
 @media (min-width: 48em) {
   html {
     font-size: 16px;
@@ -222,6 +230,52 @@ h4, h5, h6 {
   font-size: 1rem;
   line-height: normal;
   margin-bottom: 0.5rem;
+}
+
+/* Table of contents of the current article, shown in the sidebar.
+   Coherence rules: margin-top only for vertical gaps (one direction),
+   padding-left only for indentation, all values are tokens on .toc
+   that the desktop media query overrides in one place. */
+.sidebar .toc {
+  --toc-indent: 1rem;          /* list indent under a title */
+  --toc-gap: 0.2rem;           /* between entries */
+  --toc-sub-gap: 0.1rem;       /* title to subtitle */
+  --toc-title-gap: 0.25rem;    /* section title to its list */
+  --toc-section-gap: 0.75rem;  /* TOC to Other pages */
+  margin-top: 1.5rem;
+}
+/* Roomier TOC spacing on larger screens (root font is 16-20px there) */
+@media (min-width: 48em) {
+  .sidebar .toc {
+    --toc-gap: 0.3rem;
+    --toc-sub-gap: 0.3rem;
+    --toc-title-gap: 0.3rem;
+    --toc-section-gap: 1.25rem;
+  }
+}
+.sidebar .toc-title {
+  font-size: 1.25rem;
+  font-weight: bold;
+}
+.sidebar .toc > ul,
+.sidebar .toc > nav > ul {
+  margin: var(--toc-title-gap) 0 0;
+  padding-left: var(--toc-indent);
+  list-style: none;
+}
+.sidebar .toc nav li {
+  font-size: 1rem;
+  line-height: normal;
+}
+.sidebar .toc nav li + li {
+  margin-top: var(--toc-gap);
+}
+.sidebar .toc nav li > ul {
+  margin-top: var(--toc-sub-gap);
+}
+.sidebar .toc > nav + .toc-title {
+  display: block;
+  margin-top: var(--toc-section-gap);
 }
 
 /* Space for last already taken into account in .sidebar */
@@ -912,6 +966,13 @@ figure figcaption {
   .sidebar nav > ul > li {
     font-size: 1rem;
     padding: 0.25rem 0;
+  }
+
+  /* TOC entries also match ".sidebar nav > ul > li" above, which would
+     add 0.25rem vertical padding on top of the --toc-gap margin. Zero
+     it here so TOC spacing comes only from its tokens. */
+  .sidebar .toc nav li {
+    padding: 0;
   }
 
   .collapsible-button {
