@@ -249,9 +249,6 @@ h4, h5, h6 {
   padding-left: 1rem;
   list-style: none;
 }
-.sidebar .toc > nav > ul {
-  padding-left: 0;
-}
 .sidebar .toc li {
   font-size: 1rem;
   line-height: normal;
