@@ -243,15 +243,16 @@ h4, h5, h6 {
 /* Spacing between the TOC and the Other pages section below it */
 .sidebar .toc nav + .toc-title {
   display: block;
-  margin-top: 1.5rem;
+  margin-top: 0.75rem;
 }
 .sidebar .toc > ul {
   padding-left: 1rem;
 }
 /* Spacing between the Other pages title and its list */
 .sidebar .toc .toc-title + ul {
-  margin-top: 0.5rem;
+  margin-top: 0.25rem;
 }
+
 .sidebar .toc nav ul {
   margin: 0;
   padding-left: 1rem;
@@ -261,6 +262,19 @@ h4, h5, h6 {
   font-size: 1rem;
   line-height: normal;
   margin-bottom: 0.2rem;
+}
+/* Spacing between a TOC title and its subtitles */
+.sidebar .toc nav li > ul {
+  margin-top: 0.1rem;
+}
+/* Roomier TOC spacing on larger screens (root font is 16-20px there) */
+@media (min-width: 48em) {
+  .sidebar .toc nav li {
+    margin-bottom: 0.3rem;
+  }
+  .sidebar .toc nav li > ul {
+    margin-top: 0.3rem;
+  }
 }
 
 /* Space for last already taken into account in .sidebar */
