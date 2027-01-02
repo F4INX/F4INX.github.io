@@ -235,21 +235,29 @@ h4, h5, h6 {
 /* Table of contents of the current article, shown in the sidebar */
 .sidebar .toc {
   margin-top: 1.5rem;
-  padding-top: 1rem;
-  padding-bottom: 1rem;
-  border-top: var(--bar-3) solid var(--fg-color);
-  border-bottom: var(--bar-3) solid var(--fg-color);
 }
 .sidebar .toc-title {
   font-size: 1.25rem;
   font-weight: bold;
 }
-.sidebar .toc ul {
+/* Spacing between the TOC and the Other pages section below it */
+.sidebar .toc nav + .toc-title {
+  display: block;
+  margin-top: 1.5rem;
+}
+.sidebar .toc > ul {
+  padding-left: 1rem;
+}
+/* Spacing between the Other pages title and its list */
+.sidebar .toc .toc-title + ul {
+  margin-top: 0.5rem;
+}
+.sidebar .toc nav ul {
   margin: 0;
   padding-left: 1rem;
   list-style: none;
 }
-.sidebar .toc li {
+.sidebar .toc nav li {
   font-size: 1rem;
   line-height: normal;
   margin-bottom: 0.2rem;

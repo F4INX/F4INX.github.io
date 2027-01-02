@@ -9,14 +9,13 @@
     <p class="lead">{{ .Site.Params.description }}</p>
   </div>
 
-  {{- if and .IsPage .Fragments }}
-    <nav class="toc" aria-label="Table of contents">
+  {{- $hasToc := and .IsPage .Fragments }}
+  <nav{{ if $hasToc }} class="toc" aria-label="Table of contents"{{ end }}>
+    {{- if $hasToc }}
       <span class="toc-title">Contents</span>
       {{ .TableOfContents }}
-    </nav>
-  {{- end }}
-
-  <nav>
+      <span class="toc-title">Other pages</span>
+    {{- end }}
     <ul>
       <li>
         <a class="{{ if eq .Title "Home" }}active{{ end }}" href="{{ "/" | relURL }}">Home</a>
